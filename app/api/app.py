@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.api.auth import (
     SCOPE_APPROVE,
@@ -104,6 +104,14 @@ class EvolutionDecisionRequest(BaseModel):
 class EvolutionRollbackRequest(BaseModel):
     target_instance_id: str | None = None
     reason: str = "operator initiated rollback"
+
+
+class CandidateVerifyApiRequest(BaseModel):
+    proposal_key: str = "manual-verify"
+    git_ref: str = "evo/auto"
+    run_cycles: int = Field(default=1, ge=0, le=3)
+    timeout_seconds: int = Field(default=240, ge=60, le=420)
+    seed_topic: bool = True
 
 
 def create_app(
@@ -986,6 +994,52 @@ def create_app(
         _: Principal = Depends(require_scope(SCOPE_CONTROL)),
     ) -> dict[str, Any]:
         return await _rt().culling_gc.recover_orphan_candidates()
+
+    @app.get("/v5/self-edit/verifier/health")
+    async def get_candidate_verifier_health_v5(
+        _: Principal = Depends(require_scope(SCOPE_READ)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        if rt.candidate_verifier is None:
+            return {"enabled": False, "status": "disabled"}
+        try:
+            rep = await rt.candidate_verifier.health()
+            return {"enabled": True, **rep.model_dump(mode="json")}
+        except Exception as exc:
+            return {"enabled": True, "status": "unavailable", "error": str(exc)[:300]}
+
+    @app.post("/v5/self-edit/verify-candidate")
+    async def verify_self_edit_candidate_v5(
+        req: CandidateVerifyApiRequest = CandidateVerifyApiRequest(),
+        _: Principal = Depends(require_scope(SCOPE_CONTROL)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        if rt.self_edit_manager is not None:
+            return await rt.self_edit_manager.verify_candidate_ref(
+                proposal_key=req.proposal_key,
+                git_ref=req.git_ref,
+                run_cycles=req.run_cycles,
+                timeout_seconds=req.timeout_seconds,
+                seed_topic=req.seed_topic,
+            )
+        if rt.candidate_verifier is None:
+            raise HTTPException(status_code=503, detail="Host candidate verifier is not enabled")
+        from app.verifier.protocol import VerifyCandidateRequest
+
+        try:
+            v_req = VerifyCandidateRequest(
+                proposal_key=req.proposal_key,
+                git_ref=req.git_ref,
+                run_cycles=req.run_cycles,
+                timeout_seconds=req.timeout_seconds,
+                seed_topic=req.seed_topic,
+            )
+            rep = await rt.candidate_verifier.verify_candidate(v_req)
+            return rep.model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     # V2.1 AOC Control Center read-only API router (enforces Bearer Token + SCOPE_READ)
     app.include_router(create_control_center_router(_rt))

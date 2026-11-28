@@ -401,6 +401,7 @@ class OrganismRuntime:
         self.affect: AffectModulator | None = None
         self.self_edit_guard: ConstitutionGuard | None = None
         self.self_edit_proposal_manager: ProposalManager | None = None
+        self.candidate_verifier: Any = None
         self.self_edit_manager: Any = None
 
         self.loop: AutonomousLoop | None = None
@@ -518,6 +519,20 @@ class OrganismRuntime:
                 enabled=self.settings.kernel_v3.l2_evolution_bridge_enabled,
             )
             self.human_bridge.l2_bridge = self.l2_evolution_bridge
+        if self.settings.verifier.enabled or self.settings.kernel_v3.self_edit_deploy_verify_enabled:
+            from app.verifier.client import CandidateVerifierClient
+
+            v_token = (
+                self.settings.verifier.auth_token.get_secret_value()
+                if self.settings.verifier.auth_token
+                else (self.settings.api.internal_token.get_secret_value() if self.settings.api.internal_token else "")
+            )
+            self.candidate_verifier = CandidateVerifierClient(
+                socket_path=self.settings.verifier.socket_path,
+                auth_token=v_token,
+                timeout_seconds=self.settings.verifier.timeout_seconds,
+            )
+
         if self.settings.kernel_v3.self_edit_enabled:
             from app.evolution.self_edit import SelfEditManager
 
@@ -551,6 +566,11 @@ class OrganismRuntime:
                 max_loc_delta=self.settings.kernel_v3.self_edit_max_loc_delta,
                 pytest_timeout_seconds=self.settings.kernel_v3.self_edit_pytest_timeout_seconds,
                 llm_review_enabled=self.settings.kernel_v3.self_edit_llm_review_enabled,
+                candidate_verifier=self.candidate_verifier,
+                deploy_verify_enabled=self.settings.kernel_v3.self_edit_deploy_verify_enabled,
+                deploy_verify_required=self.settings.kernel_v3.self_edit_deploy_verify_required,
+                deploy_verify_cycles=self.settings.kernel_v3.self_edit_deploy_verify_cycles,
+                deploy_verify_timeout_seconds=self.settings.kernel_v3.self_edit_deploy_verify_timeout_seconds,
             )
             if self.telegram_webhook is not None:
                 self.telegram_webhook.self_edit_manager = self.self_edit_manager
