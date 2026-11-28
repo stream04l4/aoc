@@ -16,6 +16,7 @@ Environment=AOC_EVOLUTION__DOCKER_IMAGE=aoc-aoc:latest
 Environment=AOC_EVOLUTION__DOCKER_NETWORK=aoc_default
 RuntimeDirectory=aoc-verifier
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 StateDirectory=aoc-verifier
 StateDirectoryMode=0750
 Restart=always
