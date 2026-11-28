@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 
@@ -223,10 +224,17 @@ async def test_v5_5_verifier_manager_pass_fail_hard_lock_and_zero_residual(tmp_p
 
     docker_calls: list[list[str]] = []
     dropped_schemas: list[str] = []
+    captured_staging_cfg: list[dict[str, Any]] = []
     http_factory, http_calls = _make_fake_http_factory(cycle_outcome="SUCCEEDED")
 
     def _fake_docker_ok(args: list[str]) -> tuple[int, str, str]:
         docker_calls.append(list(args))
+        if args and args[0] == "run":
+            for i, tok in enumerate(args):
+                if tok == "-v" and i + 1 < len(args) and args[i + 1].endswith(":/app/config/agents.yaml:ro"):
+                    host_path = Path(args[i + 1].split(":", 1)[0])
+                    if host_path.is_file():
+                        captured_staging_cfg.append(yaml.safe_load(host_path.read_text(encoding="utf-8")) or {})
         if args[:2] == ["logs", "--tail"]:
             return 0, "INFO: Uvicorn running\ncycle.finished SUCCEEDED\n", ""
         return 0, "container-id", ""
@@ -266,6 +274,18 @@ async def test_v5_5_verifier_manager_pass_fail_hard_lock_and_zero_residual(tmp_p
     assert ":/app/app:ro" in run_joined
     assert "POST /control/cycle" in http_calls
     assert any(c[:2] == ["rm", "-f"] for c in docker_calls)
+
+    assert len(captured_staging_cfg) == 1
+    staging_agents = captured_staging_cfg[0].get("agents") or []
+    assert staging_agents and all(a.get("enabled") is False for a in staging_agents)
+    enabled_mcp = [s.get("server_name") for s in (captured_staging_cfg[0].get("mcp_servers") or []) if s.get("enabled")]
+    assert "aoc-mcp-search" in enabled_mcp and "aoc-mcp-web" in enabled_mcp
+    cfg_idx = next(i for i, tok in enumerate(run_args) if tok.endswith(":/app/config:ro"))
+    staging_idx = next(i for i, tok in enumerate(run_args) if tok.endswith("agents.staging.yaml:/app/config/agents.yaml:ro"))
+    assert cfg_idx < staging_idx
+    orig_agents_cfg = yaml.safe_load((repo_dir / "config" / "agents.yaml").read_text(encoding="utf-8"))
+    assert next(a for a in orig_agents_cfg["agents"] if a["agent_id"] == "codex")["enabled"] is True
+    assert http_calls.count("POST /world") == 3
 
     # Traceback in container logs fails verification while preserving zero-residual cleanup
     def _fake_docker_tb(args: list[str]) -> tuple[int, str, str]:
