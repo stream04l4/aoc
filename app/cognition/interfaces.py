@@ -71,6 +71,8 @@ class GoalProposal(BaseModel):
     message_to_human: dict[str, Any] | None = None
     # V4.2: optional emergent multi-hop investigation action ({action, thread_key?, core_question?, initial_leads?})
     investigation_action: dict[str, Any] | None = None
+    # V5.5: bounded-output guard verdict code (empty = candidate passed as-is)
+    output_guard: str = ""
     usage: LLMUsage = Field(default_factory=LLMUsage)
 
     @field_validator("predicted_ig")
@@ -123,6 +125,8 @@ class ActionPlan(BaseModel):
     # Advisory prediction ONLY — never directly updates drive satisfaction (task book 9.1)
     expected_improvement: float = 0.0
     rationale: str = ""
+    # V5.5: bounded-output guard verdict code (empty = candidate passed as-is)
+    output_guard: str = ""
     usage: LLMUsage = Field(default_factory=LLMUsage)
 
     @field_validator("execution_mode", mode="before")
