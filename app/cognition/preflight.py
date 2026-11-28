@@ -18,7 +18,19 @@ from typing import Any, Sequence
 from pydantic import BaseModel, Field, ValidationError
 
 from app.agents.registry import AgentRegistry
-from app.cognition.interfaces import ActionPlan, GoalProposal
+from app.cognition.interfaces import (
+    DEFAULT_GOAL_REQUIRED_FIELDS,
+    DEFAULT_PLAN_REQUIRED_FIELDS,
+    MAX_GOAL_OUTPUT_CHARS,
+    MAX_PLAN_OUTPUT_CHARS,
+    SOFT_GOAL_OUTPUT_CHARS,
+    SOFT_PLAN_OUTPUT_CHARS,
+    SOFT_TEXT_FIELD_CHARS,
+    SOFT_TITLE_FIELD_CHARS,
+    ActionPlan,
+    GoalPlanOutputGuardConfig,
+    GoalProposal,
+)
 from app.core.enums import PermissionLevel
 from app.governance.interfaces import BudgetStatus, PolicyVerdict
 from app.orchestration.orchestrator import compute_plan_hash
@@ -323,16 +335,6 @@ class ActionPreflight:
 
 GOAL_OUTPUT_GUARD_VERSION = "v1"
 
-MAX_GOAL_OUTPUT_CHARS = 4000
-MAX_PLAN_OUTPUT_CHARS = 6000
-SOFT_GOAL_OUTPUT_CHARS = 1600
-SOFT_PLAN_OUTPUT_CHARS = 2400
-SOFT_TEXT_FIELD_CHARS = 480
-SOFT_TITLE_FIELD_CHARS = 120
-
-DEFAULT_GOAL_REQUIRED_FIELDS: tuple[str, ...] = ("title", "description")
-DEFAULT_PLAN_REQUIRED_FIELDS: tuple[str, ...] = ("goal_title", "objective")
-
 GUARD_OK = "OK"
 GUARD_DISABLED = "GUARD_DISABLED"
 GUARD_EMPTY = "EMPTY_OUTPUT"
@@ -362,20 +364,6 @@ class OutputGuardVerdict(BaseModel):
     candidate_len: int = 0
     limit: int = 0
     notes: list[str] = Field(default_factory=list)
-
-
-class GoalPlanOutputGuardConfig(BaseModel):
-    """Tunable knobs for the goal/plan bounded-output guard (enabled=False disables it)."""
-
-    enabled: bool = True
-    max_goal_chars: int = MAX_GOAL_OUTPUT_CHARS
-    max_plan_chars: int = MAX_PLAN_OUTPUT_CHARS
-    soft_goal_chars: int = SOFT_GOAL_OUTPUT_CHARS
-    soft_plan_chars: int = SOFT_PLAN_OUTPUT_CHARS
-    soft_text_field_chars: int = SOFT_TEXT_FIELD_CHARS
-    soft_title_field_chars: int = SOFT_TITLE_FIELD_CHARS
-    goal_required_fields: tuple[str, ...] = DEFAULT_GOAL_REQUIRED_FIELDS
-    plan_required_fields: tuple[str, ...] = DEFAULT_PLAN_REQUIRED_FIELDS
 
 
 _goal_plan_guard_config = GoalPlanOutputGuardConfig()

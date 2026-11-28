@@ -160,6 +160,44 @@ class ActionPlan(BaseModel):
         return max(-1.0, min(1.0, float(v)))
 
 
+# ---------------------------------------------------------------------------
+# V5.5: Switchable bounded output-protection path for goal/plan generation.
+#
+# CognitionBrain enforces this guard (deterministic implementation in
+# app.cognition.preflight) on every goal/plan candidate: a configurable
+# maximum output length (hard cap), short-conclusion preference when a
+# candidate is long (truncation risk), and a minimal structured conservative
+# fallback when the candidate is empty, truncated, or malformed. The switch
+# defaults to the safe behavior (enabled=True); enabled=False here, or
+# CognitionBrain(..., output_guard_enabled=False), restores the original
+# unguarded generation path.
+# ---------------------------------------------------------------------------
+
+MAX_GOAL_OUTPUT_CHARS = 4000
+MAX_PLAN_OUTPUT_CHARS = 6000
+SOFT_GOAL_OUTPUT_CHARS = 1600
+SOFT_PLAN_OUTPUT_CHARS = 2400
+SOFT_TEXT_FIELD_CHARS = 480
+SOFT_TITLE_FIELD_CHARS = 120
+
+DEFAULT_GOAL_REQUIRED_FIELDS: tuple[str, ...] = ("title", "description")
+DEFAULT_PLAN_REQUIRED_FIELDS: tuple[str, ...] = ("goal_title", "objective")
+
+
+class GoalPlanOutputGuardConfig(BaseModel):
+    """Tunable knobs for the goal/plan bounded-output guard (enabled=False disables it)."""
+
+    enabled: bool = True
+    max_goal_chars: int = MAX_GOAL_OUTPUT_CHARS
+    max_plan_chars: int = MAX_PLAN_OUTPUT_CHARS
+    soft_goal_chars: int = SOFT_GOAL_OUTPUT_CHARS
+    soft_plan_chars: int = SOFT_PLAN_OUTPUT_CHARS
+    soft_text_field_chars: int = SOFT_TEXT_FIELD_CHARS
+    soft_title_field_chars: int = SOFT_TITLE_FIELD_CHARS
+    goal_required_fields: tuple[str, ...] = DEFAULT_GOAL_REQUIRED_FIELDS
+    plan_required_fields: tuple[str, ...] = DEFAULT_PLAN_REQUIRED_FIELDS
+
+
 class CognitiveContext(BaseModel):
     observation: Observation
     drives: list[DriveState]

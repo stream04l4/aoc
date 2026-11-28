@@ -43,6 +43,7 @@ from app.cognition.llm_adapter import OpenAICompatibleLLMAdapter
 from app.cognition.preflight import (
     conservative_action_plan,
     conservative_goal_proposal,
+    get_goal_plan_guard_config,
     protect_goal_output,
     protect_plan_output,
 )
@@ -99,7 +100,12 @@ def _fence_untrusted_observation(obs_dict: dict[str, Any]) -> dict[str, Any]:
 
 
 class CognitionBrain(BrainInterface):
-    def __init__(self, gateway: LLMGatewayInterface | OpenAICompatibleLLMAdapter) -> None:
+    def __init__(
+        self,
+        gateway: LLMGatewayInterface | OpenAICompatibleLLMAdapter,
+        *,
+        output_guard_enabled: bool | None = None,
+    ) -> None:
         if isinstance(gateway, OpenAICompatibleLLMAdapter):
             self._gateway: LLMGatewayInterface = LLMGateway(
                 llm_settings=gateway.settings,
@@ -107,6 +113,19 @@ class CognitionBrain(BrainInterface):
             )
         else:
             self._gateway = gateway
+        self._output_guard_enabled_override: bool | None = output_guard_enabled
+
+    @property
+    def output_guard_enabled(self) -> bool:
+        """V5.5: switchable bounded output-protection path for goal/plan generation.
+
+        None (default) follows the process-level GoalPlanOutputGuardConfig.enabled
+        (safe ON); explicit False restores the original unguarded generation path;
+        explicit True forces the guarded path.
+        """
+        if self._output_guard_enabled_override is None:
+            return get_goal_plan_guard_config().enabled
+        return self._output_guard_enabled_override
 
     async def assess(
         self,
@@ -268,19 +287,28 @@ class CognitionBrain(BrainInterface):
             payload["self_edit_policy_mode"] = context.self_edit_policy_mode
             if context.pending_self_edits:
                 payload["pending_self_edits"] = context.pending_self_edits[:3]
-        try:
+        if self.output_guard_enabled:
+            try:
+                proposal = await self._gateway.complete_structured(
+                    operation="generate_goal",
+                    system_prompt=system_prompt,
+                    user_payload=payload,
+                    schema_cls=GoalProposal,
+                )
+            except BrainSchemaError:
+                proposal = conservative_goal_proposal(
+                    drive_type=str(context.decision.selected_drive or ""),
+                    reason_code="LLM_SCHEMA_RETRY_EXHAUSTED",
+                )
+            proposal = protect_goal_output(proposal, drive_type=str(context.decision.selected_drive or ""))
+        else:
+            # Original (pre-V5.5) generation path: raw structured output, no guard.
             proposal = await self._gateway.complete_structured(
                 operation="generate_goal",
                 system_prompt=system_prompt,
                 user_payload=payload,
                 schema_cls=GoalProposal,
             )
-        except BrainSchemaError:
-            proposal = conservative_goal_proposal(
-                drive_type=str(context.decision.selected_drive or ""),
-                reason_code="LLM_SCHEMA_RETRY_EXHAUSTED",
-            )
-        proposal = protect_goal_output(proposal, drive_type=str(context.decision.selected_drive or ""))
         if not proposal.drive_type:
             proposal = proposal.model_copy(update={"drive_type": context.decision.selected_drive})
         return proposal
@@ -418,19 +446,27 @@ class CognitionBrain(BrainInterface):
             if context.pending_self_edits:
                 payload["pending_self_edits"] = context.pending_self_edits[:3]
         goal_title = str(context.goal.title or "") if context.goal else ""
-        try:
-            plan_obj = await self._gateway.complete_structured(
-                operation="plan",
-                system_prompt=system_prompt,
-                user_payload=payload,
-                schema_cls=ActionPlan,
-            )
-        except BrainSchemaError:
-            plan_obj = conservative_action_plan(
-                goal_title=goal_title,
-                reason_code="LLM_SCHEMA_RETRY_EXHAUSTED",
-            )
-        return protect_plan_output(plan_obj, goal_title=goal_title)
+        if self.output_guard_enabled:
+            try:
+                plan_obj = await self._gateway.complete_structured(
+                    operation="plan",
+                    system_prompt=system_prompt,
+                    user_payload=payload,
+                    schema_cls=ActionPlan,
+                )
+            except BrainSchemaError:
+                plan_obj = conservative_action_plan(
+                    goal_title=goal_title,
+                    reason_code="LLM_SCHEMA_RETRY_EXHAUSTED",
+                )
+            return protect_plan_output(plan_obj, goal_title=goal_title)
+        # Original (pre-V5.5) generation path: raw structured output, no guard.
+        return await self._gateway.complete_structured(
+            operation="plan",
+            system_prompt=system_prompt,
+            user_payload=payload,
+            schema_cls=ActionPlan,
+        )
 
     async def evaluate(self, context: EvaluationContext) -> EvaluationResult:
         system_prompt = (
