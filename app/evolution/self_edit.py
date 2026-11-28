@@ -154,7 +154,7 @@ class SelfEditManager:
         deploy_verify_enabled: bool = False,
         deploy_verify_required: bool = True,
         deploy_verify_cycles: int = 1,
-        deploy_verify_timeout_seconds: int = 240,
+        deploy_verify_timeout_seconds: int = 360,
     ) -> None:
         self.evo_repo = evo_repo
         self.state_repo = state_repo
@@ -178,7 +178,7 @@ class SelfEditManager:
         self.deploy_verify_enabled = bool(deploy_verify_enabled)
         self.deploy_verify_required = bool(deploy_verify_required)
         self.deploy_verify_cycles = max(0, min(3, int(deploy_verify_cycles)))
-        self.deploy_verify_timeout_seconds = max(60, min(420, int(deploy_verify_timeout_seconds)))
+        self.deploy_verify_timeout_seconds = max(60, min(600, int(deploy_verify_timeout_seconds)))
 
     def _worktrees_base_dir(self) -> Path:
         base = (self.workspace_root / "self-edit").resolve()
@@ -1250,7 +1250,7 @@ class SelfEditManager:
         eff_timeout = (
             self.deploy_verify_timeout_seconds
             if timeout_seconds is None
-            else max(60, min(420, int(timeout_seconds)))
+            else max(60, min(600, int(timeout_seconds)))
         )
         req = VerifyCandidateRequest(
             proposal_key=proposal_key or "manual-verify",

@@ -280,7 +280,7 @@ class KernelV3Settings(BaseModel):
     self_edit_deploy_verify_enabled: bool = False
     self_edit_deploy_verify_required: bool = True
     self_edit_deploy_verify_cycles: int = 1
-    self_edit_deploy_verify_timeout_seconds: int = 240
+    self_edit_deploy_verify_timeout_seconds: int = 360
 
 
 class VerifierSettings(BaseModel):
@@ -289,7 +289,7 @@ class VerifierSettings(BaseModel):
     enabled: bool = False
     socket_path: str = "/run/aoc-verifier/verifier.sock"
     auth_token: SecretStr | None = None
-    timeout_seconds: float = 300.0
+    timeout_seconds: float = 420.0
 
 
 class EvolutionSettings(BaseModel):

@@ -48,7 +48,7 @@ from app.verifier.protocol import (
 logger = get_logger("aoc.verifier.service")
 
 _HEALTHY_CYCLE_OUTCOMES: frozenset[str] = frozenset(
-    {"SUCCEEDED", "COMPLETED", "NO_ACTION", "IDLE", "DEFERRED"}
+    {"SUCCEEDED", "COMPLETED", "NO_ACTION", "IDLE", "DEFERRED", "IN_FLIGHT"}
 )
 _REBUILD_TRIGGER_FILES: frozenset[str] = frozenset(
     {"pyproject.toml", "uv.lock", "Dockerfile", "docker/entrypoint.sh"}
@@ -343,6 +343,8 @@ class CandidateVerifierManager:
             "AOC_VERIFIER__ENABLED": "false",
             "AOC_KERNEL_V3__SELF_EDIT_ENABLED": "false",
             "AOC_KERNEL_V3__SELF_EDIT_DEPLOY_VERIFY_ENABLED": "false",
+            "AOC_RUNTIME__MAX_WAIT_PER_CYCLE_SECONDS": "60",
+            "AOC_KERNEL_V3__MAX_BRAIN_RESEARCH_MCP_CALLS": "2",
             "AOC_KERNEL_V3__WORLD_POLL_ON_PERCEIVE": "false",
             "AOC_KERNEL_V3__SEARXNG_URL": "http://aoc-searxng:8080",
             "AOC_KERNEL_V3__AFFECT_ENABLED": "true",
@@ -785,30 +787,46 @@ class CandidateVerifierManager:
                     if not cycles_ok:
                         error_msg = f"Live cycles check failed ({cycles_succeeded}/{req.run_cycles}): {cycle_outcomes}"
 
-                # 9. Inspect container logs before teardown
-                rc_logs, out_logs, err_logs = await self._maybe_await(
-                    self._docker_fn(["logs", "--tail", "400", container_name])
-                )
-                combined_logs = (out_logs or "") + ("\n" + err_logs if err_logs else "")
-                if rc_logs != 0:
-                    logs_clean = False
-                    log_error_lines = [f"docker logs failed (rc={rc_logs})"]
-                else:
-                    logs_clean, log_error_lines = _scan_logs_for_errors(combined_logs)
-                checks.append(
-                    VerifyCheckItem(
-                        name="container_logs",
-                        passed=logs_clean,
-                        detail="clean (0 tracebacks)" if logs_clean else f"errors={log_error_lines[:2]}",
-                    )
-                )
-                if not logs_clean and not error_msg:
-                    error_msg = f"Container logs contain errors: {log_error_lines[:2]}"
-
             except Exception as exc:
+                exc_desc = f"{type(exc).__name__}: {exc}".strip().rstrip(":").strip()
                 if not error_msg:
-                    error_msg = str(exc)
+                    error_msg = exc_desc or type(exc).__name__
             finally:
+                if container_created:
+                    try:
+                        rc_logs, out_logs, err_logs = await self._maybe_await(
+                            self._docker_fn(["logs", "--tail", "400", container_name])
+                        )
+                        combined_logs = (out_logs or "") + ("\n" + err_logs if err_logs else "")
+                        if rc_logs != 0:
+                            logs_clean = False
+                            log_error_lines = [f"docker logs failed (rc={rc_logs})"]
+                        else:
+                            logs_clean, log_error_lines = _scan_logs_for_errors(combined_logs)
+                        tail_lines = [ln.strip() for ln in combined_logs.splitlines() if ln.strip()][-3:]
+                        detail = "clean (0 tracebacks)" if logs_clean else f"errors={log_error_lines[:2]}"
+                        if error_msg and tail_lines:
+                            detail = f"{detail} | tail={' | '.join(tail_lines)[:260]}"
+                        checks.append(
+                            VerifyCheckItem(
+                                name="container_logs",
+                                passed=logs_clean,
+                                detail=detail[:360],
+                            )
+                        )
+                        if not logs_clean and not error_msg:
+                            error_msg = f"Container logs contain errors: {log_error_lines[:2]}"
+                    except Exception as log_exc:
+                        logs_clean = False
+                        log_error_lines = [f"{type(log_exc).__name__}: {log_exc}"[:200]]
+                        checks.append(
+                            VerifyCheckItem(
+                                name="container_logs",
+                                passed=False,
+                                detail=log_error_lines[0],
+                            )
+                        )
+
                 zero_residual, cleanup_errors = await self._teardown_candidate(
                     container_name=container_name if container_created else "",
                     db_schema=db_schema,

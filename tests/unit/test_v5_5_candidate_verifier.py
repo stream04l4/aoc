@@ -289,6 +289,39 @@ async def test_v5_5_verifier_manager_pass_fail_hard_lock_and_zero_residual(tmp_p
     assert res_tb.zero_residual is True
     assert list(inst_root.iterdir()) == []
 
+    # Cycle ReadTimeout("") records explicit ReadTimeout error and STILL inspects container logs before teardown
+    def _timeout_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/control/cycle":
+            raise httpx.ReadTimeout("")
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok", "database": "ok", "lifecycle": "ACTIVE", "scheduler_running": False})
+        if request.url.path == "/drives":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/v2/control-center/config":
+            return httpx.Response(200, json={"domains": [{"id": f"d{i}"} for i in range(12)]})
+        if request.url.path == "/v5/observability/self-evolution":
+            return httpx.Response(200, json={"read_only": True})
+        if request.url.path == "/world":
+            return httpx.Response(200, json={"kind": "knowledge_topic"})
+        return httpx.Response(404)
+
+    mgr_to = CandidateVerifierManager(
+        repo_root=repo_dir,
+        instances_root=inst_root,
+        disk_free_ratio_fn=lambda _: 0.45,
+        docker_fn=_fake_docker_ok,
+        http_client_factory=lambda timeout=15.0: httpx.AsyncClient(transport=httpx.MockTransport(_timeout_handler), timeout=timeout),
+        schema_drop_fn=lambda _: True,
+        schema_exists_fn=lambda _: False,
+        port_allocator_fn=lambda s, e: 9217,
+    )
+    res_to = await mgr_to.verify_candidate(VerifyCandidateRequest(proposal_key="evo-to", git_ref="evo/auto", run_cycles=1))
+    assert res_to.passed is False
+    assert "ReadTimeout" in (res_to.error or "")
+    assert res_to.logs_clean is True
+    assert res_to.zero_residual is True
+    assert list(inst_root.iterdir()) == []
+
     # Hard-locked modification rejected before launching any container
     docker_blocked_calls: list[list[str]] = []
     mgr_lock = CandidateVerifierManager(

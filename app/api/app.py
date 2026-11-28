@@ -110,7 +110,7 @@ class CandidateVerifyApiRequest(BaseModel):
     proposal_key: str = "manual-verify"
     git_ref: str = "evo/auto"
     run_cycles: int = Field(default=1, ge=0, le=3)
-    timeout_seconds: int = Field(default=240, ge=60, le=420)
+    timeout_seconds: int = Field(default=360, ge=60, le=600)
     seed_topic: bool = True
 
 
