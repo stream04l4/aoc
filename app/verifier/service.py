@@ -1,0 +1,1021 @@
+"""Controlled Host Candidate Verifier Service over Unix Domain Socket (V5.5).
+
+Deploys `evo/auto` commits inside an ephemeral, tightly sandboxed Docker
+container backed by an isolated PostgreSQL schema (`aoc_inst_vfy_*`), probes
+health & APIs, executes real autonomous cycle(s) against the configured LLM,
+scans container logs for tracebacks, and performs zero-residual teardown.
+
+NEVER exposes host root, sudo, or `/var/run/docker.sock` into AOC containers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+from urllib.parse import quote_plus
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException
+from sqlalchemy import text
+
+from app.core.config import PROJECT_ROOT, get_settings
+from app.evolution.constitution_guard import CONSTITUTIONAL_FILES, is_hard_locked_path
+from app.observability.logging import configure_logging, get_logger
+from app.perception.interfaces import utcnow
+from app.runner.service import bind_uds_socket_0660
+from app.storage.database import Database
+from app.verifier.protocol import (
+    CleanupOrphansResponse,
+    VerifyCandidateRequest,
+    VerifyCandidateResponse,
+    VerifyCheckItem,
+    VerifierHealthResponse,
+    is_valid_verify_container,
+    is_valid_verify_schema,
+)
+
+logger = get_logger("aoc.verifier.service")
+
+_HEALTHY_CYCLE_OUTCOMES: frozenset[str] = frozenset(
+    {"SUCCEEDED", "COMPLETED", "NO_ACTION", "IDLE", "DEFERRED"}
+)
+_REBUILD_TRIGGER_FILES: frozenset[str] = frozenset(
+    {"pyproject.toml", "uv.lock", "Dockerfile", "docker/entrypoint.sh"}
+)
+_VERIFY_DIR_RE = re.compile(r"^verify-[0-9a-f]{8}$")
+_TRACEBACK_RE = re.compile(r"(?:Traceback \(most recent call last\):|\bCRITICAL\b)")
+
+
+def _default_free_disk_ratio(path: Path) -> float:
+    probe = path
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    usage = shutil.disk_usage(probe)
+    return float(usage.free) / float(max(1, usage.total))
+
+
+def _load_env_file(env_path: Path) -> dict[str, str]:
+    if not env_path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def _pick_free_local_port(port_start: int, port_end: int) -> int:
+    for port in range(int(port_start), int(port_end) + 1):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", port))
+            return port
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    raise RuntimeError(f"No free local verifier ports available in {port_start}-{port_end}")
+
+
+def _scan_logs_for_errors(logs_text: str) -> tuple[bool, list[str]]:
+    if not logs_text:
+        return True, []
+    bad_lines: list[str] = []
+    lines = logs_text.splitlines()
+    for idx, line in enumerate(lines):
+        if _TRACEBACK_RE.search(line):
+            snippet = " | ".join(lines[idx : idx + 3])[:300]
+            bad_lines.append(snippet)
+            if len(bad_lines) >= 8:
+                break
+    return len(bad_lines) == 0, bad_lines
+
+
+class CandidateVerifierManager:
+    """Manages ephemeral candidate deployment, live verification, and zero-residual cleanup."""
+
+    def __init__(
+        self,
+        *,
+        verifier_id: str = "host-verifier-1",
+        socket_path: str = "/run/aoc-verifier/verifier.sock",
+        repo_root: str | Path = PROJECT_ROOT,
+        instances_root: str | Path = "/home/ubuntu/aoc-instances",
+        docker_image: str = "aoc-aoc:latest",
+        docker_network: str = "aoc_default",
+        port_start: int = 9211,
+        port_end: int = 9219,
+        min_free_disk_ratio: float = 0.15,
+        auth_token: str = "",
+        pg_host_db_url: str = "",
+        pg_user: str = "",
+        pg_password: str = "",
+        pg_db: str = "",
+        admin_key: str = "",
+        disk_free_ratio_fn: Callable[[Path], float] | None = None,
+        git_fn: Callable[[Path, list[str]], Awaitable[tuple[int, str, str]] | tuple[int, str, str]] | None = None,
+        docker_fn: Callable[[list[str]], Awaitable[tuple[int, str, str]] | tuple[int, str, str]] | None = None,
+        http_client_factory: Callable[..., httpx.AsyncClient] | None = None,
+        schema_drop_fn: Callable[[str], Awaitable[bool] | bool] | None = None,
+        schema_exists_fn: Callable[[str], Awaitable[bool] | bool] | None = None,
+        schema_list_fn: Callable[[], Awaitable[list[str]] | list[str]] | None = None,
+        port_allocator_fn: Callable[[int, int], int] | None = None,
+    ) -> None:
+        self.verifier_id = verifier_id
+        self.socket_path = socket_path
+        self.repo_root = Path(repo_root).resolve()
+        self.instances_root = Path(instances_root).resolve()
+        self.docker_image = docker_image
+        self.docker_network = docker_network
+        self.port_start = int(port_start)
+        self.port_end = int(port_end)
+        self.min_free_disk_ratio = float(min_free_disk_ratio)
+
+        env_file_vals = _load_env_file(self.repo_root / ".env")
+        self.auth_token = (
+            auth_token
+            or os.environ.get("AOC_VERIFIER__AUTH_TOKEN")
+            or os.environ.get("AOC_API__INTERNAL_TOKEN")
+            or env_file_vals.get("AOC_VERIFIER__AUTH_TOKEN")
+            or env_file_vals.get("AOC_API__INTERNAL_TOKEN")
+            or ""
+        )
+        self.admin_key = (
+            admin_key
+            or os.environ.get("AOC_API__ADMIN_KEY")
+            or env_file_vals.get("AOC_API__ADMIN_KEY")
+            or ""
+        )
+        self.pg_user = pg_user or os.environ.get("POSTGRES_USER") or env_file_vals.get("POSTGRES_USER") or "aoc"
+        self.pg_password = (
+            pg_password
+            or os.environ.get("POSTGRES_PASSWORD")
+            or env_file_vals.get("POSTGRES_PASSWORD")
+            or "aoc_local_dev"
+        )
+        self.pg_db = pg_db or os.environ.get("POSTGRES_DB") or env_file_vals.get("POSTGRES_DB") or "aoc"
+        self.pg_host_db_url = pg_host_db_url or (
+            f"postgresql+asyncpg://{quote_plus(self.pg_user)}:{quote_plus(self.pg_password)}"
+            f"@127.0.0.1:5433/{self.pg_db}"
+        )
+
+        self._disk_free_ratio_fn = disk_free_ratio_fn or _default_free_disk_ratio
+        self._git_fn = git_fn or self._default_git
+        self._docker_fn = docker_fn or self._default_docker
+        self._http_client_factory = http_client_factory
+        self._schema_drop_fn = schema_drop_fn or self._default_schema_drop
+        self._schema_exists_fn = schema_exists_fn or self._default_schema_exists
+        self._schema_list_fn = schema_list_fn or self._default_schema_list
+        self._port_allocator_fn = port_allocator_fn or _pick_free_local_port
+
+        self._lock = asyncio.Lock()
+        self._total_verifications = 0
+
+    @staticmethod
+    async def _maybe_await(val: Any) -> Any:
+        if hasattr(val, "__await__"):
+            return await val
+        return val
+
+    def _make_http_client(self, timeout: float = 15.0) -> httpx.AsyncClient:
+        if self._http_client_factory is not None:
+            return self._http_client_factory(timeout=timeout)
+        return httpx.AsyncClient(timeout=timeout)
+
+    def _container_db_url(self) -> str:
+        return (
+            f"postgresql+asyncpg://{quote_plus(self.pg_user)}:{quote_plus(self.pg_password)}"
+            f"@aoc-postgres:5432/{self.pg_db}"
+        )
+
+    async def _default_git(self, cwd: Path, args: list[str]) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            "-c",
+            "safe.directory=*",
+            "-C",
+            str(cwd),
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=45.0)
+        return proc.returncode or 0, out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace")
+
+    async def _default_docker(self, args: list[str]) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            "docker",
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+        return proc.returncode or 0, out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace")
+
+    async def _default_schema_drop(self, schema_name: str) -> bool:
+        if not is_valid_verify_schema(schema_name):
+            raise PermissionError(f"Refusing to drop non-verifier schema: {schema_name}")
+        db = Database(self.pg_host_db_url)
+        try:
+            async with db.engine.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
+            return True
+        finally:
+            await db.dispose()
+
+    async def _default_schema_exists(self, schema_name: str) -> bool:
+        if not is_valid_verify_schema(schema_name):
+            return False
+        db = Database(self.pg_host_db_url)
+        try:
+            async with db.engine.connect() as conn:
+                row = (
+                    await conn.execute(
+                        text("SELECT 1 FROM information_schema.schemata WHERE schema_name = :schema"),
+                        {"schema": schema_name},
+                    )
+                ).scalar_one_or_none()
+                return row is not None
+        finally:
+            await db.dispose()
+
+    async def _default_schema_list(self) -> list[str]:
+        db = Database(self.pg_host_db_url)
+        try:
+            async with db.engine.connect() as conn:
+                rows = (
+                    await conn.execute(
+                        text(
+                            "SELECT schema_name FROM information_schema.schemata "
+                            "WHERE schema_name LIKE 'aoc_inst_vfy_%'"
+                        )
+                    )
+                ).fetchall()
+            return [str(r[0]) for r in rows if is_valid_verify_schema(str(r[0]))]
+        finally:
+            await db.dispose()
+
+    def build_docker_run_args(
+        self,
+        *,
+        hex8: str,
+        container_name: str,
+        db_schema: str,
+        wt_dir: Path,
+        ws_dir: Path,
+        api_port: int,
+    ) -> list[str]:
+        """Construct ephemeral, non-privileged `docker run` arguments reusing parent image."""
+        if not is_valid_verify_container(container_name):
+            raise ValueError(f"Invalid verify container_name: {container_name}")
+        if not is_valid_verify_schema(db_schema):
+            raise ValueError(f"Invalid verify db_schema: {db_schema}")
+
+        args: list[str] = [
+            "run",
+            "-d",
+            "--name",
+            container_name,
+            "--label",
+            "aoc.role=candidate_verifier",
+            "--label",
+            f"aoc.verify_id=vfy_{hex8}",
+            "--network",
+            self.docker_network,
+            "--memory",
+            "1024m",
+            "--cpus",
+            "1.5",
+            "-p",
+            f"127.0.0.1:{api_port}:9200",
+        ]
+        env_file = self.repo_root / ".env"
+        if env_file.is_file():
+            args.extend(["--env-file", str(env_file)])
+
+        # Strictly mount candidate code RO + isolated workspace RW (NEVER docker.sock or runner.sock)
+        args.extend(
+            [
+                "-v",
+                f"{wt_dir / 'app'}:/app/app:ro",
+                "-v",
+                f"{wt_dir / 'config'}:/app/config:ro",
+                "-v",
+                f"{wt_dir / 'migrations'}:/app/migrations:ro",
+                "-v",
+                f"{wt_dir / 'main.py'}:/app/main.py:ro",
+                "-v",
+                f"{ws_dir}:{ws_dir}",
+            ]
+        )
+        emb_cache = self.repo_root / ".cache" / "embeddings"
+        if emb_cache.exists():
+            args.extend(["-v", f"{emb_cache}:/app/.cache/embeddings:ro"])
+
+        isolated_envs = {
+            "AOC_ORGANISM__NAME": f"AOC-VFY-{hex8}",
+            "AOC_DATABASE__URL": self._container_db_url(),
+            "AOC_DATABASE__SCHEMA_NAME": db_schema,
+            "AOC_API__HOST": "0.0.0.0",
+            "AOC_ENABLE_SCHEDULER": "false",
+            "AOC_RUNNER__ENABLED": "false",
+            "AOC_MEMORY__PROVIDER": "none",
+            "AOC_MEMORY__EMBEDDING_ENDPOINT": "http://127.0.0.1:9200/v1",
+            "AOC_EMBEDDING__PROVIDER": "local_onnx",
+            "AOC_TELEGRAM__ENABLED": "false",
+            "AOC_TELEGRAM__POLLING_ENABLED": "false",
+            "AOC_SOCIAL__ENABLED": "false",
+            "AOC_VERIFIER__ENABLED": "false",
+            "AOC_KERNEL_V3__SELF_EDIT_ENABLED": "false",
+            "AOC_KERNEL_V3__SELF_EDIT_DEPLOY_VERIFY_ENABLED": "false",
+            "AOC_KERNEL_V3__WORLD_POLL_ON_PERCEIVE": "false",
+            "AOC_KERNEL_V3__SEARXNG_URL": "http://aoc-searxng:8080",
+            "AOC_KERNEL_V3__AFFECT_ENABLED": "true",
+            "AOC_KERNEL_V3__SKILL_RUNTIME_ENABLED": "true",
+            "AOC_KERNEL_V3__SKILL_FIRST_PLANNING_ENABLED": "true",
+            "AOC_KERNEL_V3__SKILL_MCP_BRIDGE_ENABLED": "true",
+            "AOC_KERNEL_V3__PLAYBOOKS_ENABLED": "true",
+            "AOC_KERNEL_V3__OPEN_PUBLIC_PERCEPTION_ENABLED": "true",
+            "AOC_KERNEL_V3__INVESTIGATIONS_ENABLED": "true",
+            "AOC_KERNEL_V3__BRAIN_RESEARCH_ENABLED": "true",
+            "AOC_KERNEL_V3__INTEREST_PORTFOLIO_ENABLED": "true",
+            "AOC_KERNEL_V3__REPRODUCTION_QUALITY_SCORING_ENABLED": "true",
+            "AOC_GOVERNANCE__WORKSPACE_ROOT": str(ws_dir),
+        }
+        for k, v in isolated_envs.items():
+            args.extend(["-e", f"{k}={v}"])
+        args.append(self.docker_image)
+        return args
+
+    async def health(self) -> VerifierHealthResponse:
+        docker_ok = False
+        try:
+            rc, _, _ = await self._maybe_await(self._docker_fn(["version", "--format", "{{.Server.Version}}"]))
+            docker_ok = rc == 0
+        except Exception:
+            docker_ok = False
+
+        free_ratio: float | None = None
+        try:
+            free_ratio = round(float(self._disk_free_ratio_fn(self.instances_root)), 4)
+        except Exception:
+            free_ratio = None
+
+        return VerifierHealthResponse(
+            status="ok" if docker_ok else "degraded",
+            verifier_id=self.verifier_id,
+            socket_path=self.socket_path,
+            docker_available=docker_ok,
+            busy=self._lock.locked(),
+            free_disk_ratio=free_ratio,
+            min_free_disk_ratio=self.min_free_disk_ratio,
+            instances_root=str(self.instances_root),
+            docker_image=self.docker_image,
+            total_verifications=self._total_verifications,
+        )
+
+    async def _teardown_candidate(
+        self,
+        *,
+        container_name: str,
+        db_schema: str,
+        wt_dir: Path | None,
+        base_dir: Path | None,
+    ) -> tuple[bool, list[str]]:
+        errors: list[str] = []
+
+        if container_name and is_valid_verify_container(container_name):
+            try:
+                rc, _, err = await self._maybe_await(self._docker_fn(["rm", "-f", container_name]))
+                if rc != 0 and "no such container" not in err.lower():
+                    errors.append(f"docker rm -f failed: {err.strip() or rc}")
+            except Exception as exc:
+                errors.append(f"docker rm -f error: {exc}")
+
+        if db_schema and is_valid_verify_schema(db_schema):
+            try:
+                dropped = bool(await self._maybe_await(self._schema_drop_fn(db_schema)))
+                if not dropped:
+                    errors.append(f"schema drop returned False: {db_schema}")
+                elif bool(await self._maybe_await(self._schema_exists_fn(db_schema))):
+                    errors.append(f"residual schema still exists: {db_schema}")
+            except Exception as exc:
+                errors.append(f"schema drop error: {exc}")
+
+        if wt_dir is not None and wt_dir.exists():
+            try:
+                await self._maybe_await(self._git_fn(self.repo_root, ["worktree", "remove", "--force", str(wt_dir)]))
+            except Exception as exc:
+                errors.append(f"git worktree remove error: {exc}")
+        try:
+            await self._maybe_await(self._git_fn(self.repo_root, ["worktree", "prune"]))
+        except Exception:
+            pass
+
+        if base_dir is not None:
+            resolved_base = base_dir.resolve()
+            if self.instances_root in resolved_base.parents and _VERIFY_DIR_RE.fullmatch(resolved_base.name):
+                if resolved_base.exists():
+                    shutil.rmtree(resolved_base, ignore_errors=True)
+                if resolved_base.exists():
+                    errors.append(f"verify directory residue remains: {resolved_base}")
+
+        return len(errors) == 0, errors
+
+    async def cleanup_orphans(self) -> CleanupOrphansResponse:
+        """Remove any leftover `aoc-cand-vfy_*` containers, `aoc_inst_vfy_*` schemas, and `verify-*` dirs."""
+        if self._lock.locked():
+            return CleanupOrphansResponse(ok=True, errors=["skipped: verification currently active"])
+
+        removed_containers: list[str] = []
+        dropped_schemas: list[str] = []
+        removed_dirs: list[str] = []
+        errors: list[str] = []
+
+        # 1. Containers by label/name prefix
+        try:
+            rc, out, _ = await self._maybe_await(
+                self._docker_fn(["ps", "-a", "--filter", "label=aoc.role=candidate_verifier", "--format", "{{.Names}}"])
+            )
+            names = {ln.strip() for ln in out.splitlines() if ln.strip()} if rc == 0 else set()
+            rc2, out2, _ = await self._maybe_await(
+                self._docker_fn(["ps", "-a", "--filter", "name=aoc-cand-vfy_", "--format", "{{.Names}}"])
+            )
+            if rc2 == 0:
+                names.update(ln.strip() for ln in out2.splitlines() if ln.strip())
+            for cname in sorted(names):
+                if not is_valid_verify_container(cname):
+                    continue
+                rm_rc, _, rm_err = await self._maybe_await(self._docker_fn(["rm", "-f", cname]))
+                if rm_rc == 0 or "no such container" in rm_err.lower():
+                    removed_containers.append(cname)
+                else:
+                    errors.append(f"remove container {cname}: {rm_err.strip()}")
+        except Exception as exc:
+            errors.append(f"cleanup containers failed: {exc}")
+
+        # 2. Schemas matching ^aoc_inst_vfy_[0-9a-f]{8}$
+        try:
+            schemas = await self._maybe_await(self._schema_list_fn())
+            for sname in schemas:
+                if is_valid_verify_schema(str(sname)):
+                    ok_drop = bool(await self._maybe_await(self._schema_drop_fn(str(sname))))
+                    if ok_drop:
+                        dropped_schemas.append(str(sname))
+                    else:
+                        errors.append(f"drop schema failed: {sname}")
+        except Exception as exc:
+            errors.append(f"cleanup schemas failed: {exc}")
+
+        # 3. Leftover verify-* directories under instances_root
+        try:
+            if self.instances_root.is_dir():
+                for child in sorted(self.instances_root.iterdir()):
+                    if child.is_dir() and _VERIFY_DIR_RE.fullmatch(child.name):
+                        wt = child / "repo"
+                        if wt.exists():
+                            await self._maybe_await(
+                                self._git_fn(self.repo_root, ["worktree", "remove", "--force", str(wt)])
+                            )
+                        shutil.rmtree(child, ignore_errors=True)
+                        if not child.exists():
+                            removed_dirs.append(child.name)
+                        else:
+                            errors.append(f"failed to remove dir: {child}")
+            await self._maybe_await(self._git_fn(self.repo_root, ["worktree", "prune"]))
+        except Exception as exc:
+            errors.append(f"cleanup dirs failed: {exc}")
+
+        return CleanupOrphansResponse(
+            ok=len(errors) == 0,
+            containers_removed=removed_containers,
+            schemas_dropped=dropped_schemas,
+            dirs_removed=removed_dirs,
+            errors=errors,
+        )
+
+    async def verify_candidate(self, req: VerifyCandidateRequest) -> VerifyCandidateResponse:
+        """Deploy candidate commit in isolation, probe health/APIs/cycle(s), scan logs, and teardown."""
+        async with self._lock:
+            t0 = time.monotonic()
+            self._total_verifications += 1
+            hex8 = uuid.uuid4().hex[:8]
+            verify_id = f"vfy_{hex8}"
+            container_name = f"aoc-cand-{verify_id}"
+            db_schema = f"aoc_inst_{verify_id}"
+            base_dir = self.instances_root / f"verify-{hex8}"
+            wt_dir = base_dir / "repo"
+            ws_dir = base_dir / "workspace"
+
+            checks: list[VerifyCheckItem] = []
+            resolved_commit = ""
+            api_port: int | None = None
+            image_rebuild_needed = False
+            startup_ok = False
+            api_smoke_ok = False
+            constitution_ok = False
+            cycles_attempted = 0
+            cycles_succeeded = 0
+            cycle_outcomes: list[dict[str, Any]] = []
+            drives_snapshot: list[dict[str, Any]] = []
+            logs_clean = False
+            log_error_lines: list[str] = []
+            error_msg: str | None = None
+            container_created = False
+            worktree_created = False
+
+            try:
+                # 1. Disk safety gate
+                free_ratio = float(self._disk_free_ratio_fn(self.instances_root))
+                if free_ratio < self.min_free_disk_ratio:
+                    checks.append(
+                        VerifyCheckItem(
+                            name="disk_headroom",
+                            passed=False,
+                            detail=f"free={free_ratio:.1%} < min={self.min_free_disk_ratio:.0%}",
+                        )
+                    )
+                    error_msg = f"Insufficient disk headroom ({free_ratio:.1%} < {self.min_free_disk_ratio:.0%})"
+                    return self._build_response(
+                        passed=False,
+                        verify_id=verify_id,
+                        req=req,
+                        resolved_commit=resolved_commit,
+                        container_name=container_name,
+                        db_schema=db_schema,
+                        api_port=api_port,
+                        image_rebuild_needed=image_rebuild_needed,
+                        startup_ok=startup_ok,
+                        api_smoke_ok=api_smoke_ok,
+                        constitution_ok=constitution_ok,
+                        cycles_attempted=cycles_attempted,
+                        cycles_succeeded=cycles_succeeded,
+                        cycle_outcomes=cycle_outcomes,
+                        drives_snapshot=drives_snapshot,
+                        logs_clean=logs_clean,
+                        log_error_lines=log_error_lines,
+                        zero_residual=True,
+                        cleanup_errors=[],
+                        duration_seconds=time.monotonic() - t0,
+                        checks=checks,
+                        error=error_msg,
+                    )
+                checks.append(VerifyCheckItem(name="disk_headroom", passed=True, detail=f"free={free_ratio:.1%}"))
+
+                # 2. Resolve commit SHA
+                rc, out, err = await self._maybe_await(
+                    self._git_fn(self.repo_root, ["rev-parse", "--verify", f"{req.git_ref}^{{commit}}"])
+                )
+                if rc != 0 or not out.strip():
+                    error_msg = f"Cannot resolve git_ref '{req.git_ref}': {(err or out).strip()}"
+                    checks.append(VerifyCheckItem(name="resolve_git_ref", passed=False, detail=error_msg[:200]))
+                    raise RuntimeError(error_msg)
+                resolved_commit = out.strip()
+                checks.append(
+                    VerifyCheckItem(name="resolve_git_ref", passed=True, detail=resolved_commit[:12])
+                )
+
+                # 3. Inspect changed files vs main for hard-lock violations & image rebuild signal
+                rc_diff, out_diff, _ = await self._maybe_await(
+                    self._git_fn(self.repo_root, ["diff", "--name-only", f"main...{resolved_commit}"])
+                )
+                changed = [ln.strip() for ln in out_diff.splitlines() if ln.strip()] if rc_diff == 0 else []
+                locked_hits = [p for p in changed if is_hard_locked_path(p)[0]]
+                if locked_hits:
+                    error_msg = f"Candidate modifies hard-locked paths: {locked_hits}"
+                    checks.append(VerifyCheckItem(name="hard_lock_diff", passed=False, detail=error_msg[:200]))
+                    raise PermissionError(error_msg)
+                image_rebuild_needed = any(p in _REBUILD_TRIGGER_FILES for p in changed)
+                checks.append(
+                    VerifyCheckItem(
+                        name="hard_lock_diff",
+                        passed=True,
+                        detail=f"changed={len(changed)}, rebuild_needed={image_rebuild_needed}",
+                    )
+                )
+
+                # 4. Create detached worktree + isolated workspace
+                base_dir.mkdir(parents=True, exist_ok=True)
+                ws_dir.mkdir(parents=True, exist_ok=True)
+                rc_wt, _, err_wt = await self._maybe_await(
+                    self._git_fn(self.repo_root, ["worktree", "add", "--detach", str(wt_dir), resolved_commit])
+                )
+                if rc_wt != 0:
+                    error_msg = f"git worktree add failed: {err_wt.strip()}"
+                    checks.append(VerifyCheckItem(name="checkout_worktree", passed=False, detail=error_msg[:200]))
+                    raise RuntimeError(error_msg)
+                worktree_created = True
+
+                missing_const = [f for f in CONSTITUTIONAL_FILES if not (wt_dir / f).is_file()]
+                constitution_ok = len(missing_const) == 0
+                checks.append(
+                    VerifyCheckItem(
+                        name="constitutional_files",
+                        passed=constitution_ok,
+                        detail=f"{len(CONSTITUTIONAL_FILES) - len(missing_const)}/{len(CONSTITUTIONAL_FILES)} present"
+                        if constitution_ok
+                        else f"missing={missing_const[:5]}",
+                    )
+                )
+                if not constitution_ok:
+                    error_msg = f"Missing constitutional files in candidate: {missing_const}"
+                    raise RuntimeError(error_msg)
+
+                # 5. Allocate local port and launch isolated candidate container
+                api_port = int(self._port_allocator_fn(self.port_start, self.port_end))
+                docker_args = self.build_docker_run_args(
+                    hex8=hex8,
+                    container_name=container_name,
+                    db_schema=db_schema,
+                    wt_dir=wt_dir,
+                    ws_dir=ws_dir,
+                    api_port=api_port,
+                )
+                rc_run, _, err_run = await self._maybe_await(self._docker_fn(docker_args))
+                if rc_run != 0:
+                    error_msg = f"docker run failed: {err_run.strip()}"
+                    checks.append(VerifyCheckItem(name="container_launch", passed=False, detail=error_msg[:200]))
+                    raise RuntimeError(error_msg)
+                container_created = True
+                checks.append(
+                    VerifyCheckItem(
+                        name="container_launch",
+                        passed=True,
+                        detail=f"{container_name} @ 127.0.0.1:{api_port}",
+                    )
+                )
+
+                # 6. Health polling
+                base_url = f"http://127.0.0.1:{api_port}"
+                health_budget = min(90.0, max(30.0, float(req.timeout_seconds) * 0.45))
+                health_deadline = time.monotonic() + health_budget
+                last_health_detail = "no response"
+                async with self._make_http_client(timeout=10.0) as client:
+                    while time.monotonic() < health_deadline:
+                        try:
+                            resp = await client.get(f"{base_url}/health")
+                            if resp.status_code == 200:
+                                body = resp.json()
+                                last_health_detail = json.dumps(body, ensure_ascii=False)[:200]
+                                if (
+                                    body.get("status") == "ok"
+                                    and body.get("database") == "ok"
+                                    and body.get("lifecycle") == "ACTIVE"
+                                    and body.get("scheduler_running") is False
+                                ):
+                                    startup_ok = True
+                                    break
+                        except Exception as exc:
+                            last_health_detail = str(exc)[:180]
+                        await asyncio.sleep(1.5)
+
+                    checks.append(
+                        VerifyCheckItem(name="health_probe", passed=startup_ok, detail=last_health_detail)
+                    )
+                    if not startup_ok:
+                        error_msg = f"Candidate /health probe failed: {last_health_detail}"
+                        raise RuntimeError(error_msg)
+
+                    # 7. Authenticated API smoke checks
+                    headers = {"Authorization": f"Bearer {self.admin_key}"} if self.admin_key else {}
+                    r_drv = await client.get(f"{base_url}/drives", headers=headers)
+                    r_cfg = await client.get(f"{base_url}/v2/control-center/config", headers=headers)
+                    r_se = await client.get(f"{base_url}/v5/observability/self-evolution?hours=24", headers=headers)
+                    cfg_domains = len((r_cfg.json() or {}).get("domains") or []) if r_cfg.status_code == 200 else 0
+                    api_smoke_ok = (
+                        r_drv.status_code == 200
+                        and r_cfg.status_code == 200
+                        and cfg_domains == 12
+                        and r_se.status_code == 200
+                    )
+                    checks.append(
+                        VerifyCheckItem(
+                            name="api_smoke",
+                            passed=api_smoke_ok,
+                            detail=f"drives={r_drv.status_code}, cc_cfg={r_cfg.status_code}({cfg_domains}d), se={r_se.status_code}",
+                        )
+                    )
+                    if not api_smoke_ok:
+                        error_msg = f"API smoke failed: drives={r_drv.status_code}, cfg={r_cfg.status_code}, se={r_se.status_code}"
+                        raise RuntimeError(error_msg)
+
+                    # 8. Execute bounded live autonomous cycle(s)
+                    if req.run_cycles > 0:
+                        if req.seed_topic:
+                            await client.post(
+                                f"{base_url}/world",
+                                headers=headers,
+                                json={
+                                    "kind": "knowledge_topic",
+                                    "key": f"verify:staging_smoke_{hex8}",
+                                    "value": {
+                                        "title": "Candidate Staging Smoke Check: verify bounded structured reasoning",
+                                        "summary": "Safe read-only brain_research verification topic for candidate deploy test.",
+                                        "domain": "systems",
+                                    },
+                                    "status": "open",
+                                    "source": "candidate_verifier",
+                                    "is_simulated": False,
+                                    "wake": False,
+                                },
+                            )
+
+                        for idx in range(req.run_cycles):
+                            remaining = max(15.0, float(req.timeout_seconds) - (time.monotonic() - t0) - 10.0)
+                            cycles_attempted += 1
+                            c_resp = await client.post(
+                                f"{base_url}/control/cycle",
+                                headers=headers,
+                                timeout=remaining,
+                            )
+                            if c_resp.status_code >= 400:
+                                cycle_outcomes.append(
+                                    {"cycle_idx": idx + 1, "status_code": c_resp.status_code, "error": c_resp.text[:240]}
+                                )
+                                break
+                            c_data = c_resp.json()
+                            outcome = str(c_data.get("outcome") or "UNKNOWN").upper()
+                            dec = c_data.get("decision") if isinstance(c_data.get("decision"), dict) else {}
+                            entry = {
+                                "cycle_idx": idx + 1,
+                                "outcome": outcome,
+                                "selected_drive": dec.get("selected_drive"),
+                                "seconds": c_data.get("seconds"),
+                            }
+                            cycle_outcomes.append(entry)
+                            if outcome in _HEALTHY_CYCLE_OUTCOMES:
+                                cycles_succeeded += 1
+
+                        r_drv_after = await client.get(f"{base_url}/drives", headers=headers)
+                        if r_drv_after.status_code == 200 and isinstance(r_drv_after.json(), list):
+                            drives_snapshot = [
+                                {
+                                    "drive_type": d.get("drive_type"),
+                                    "satisfaction": round(float(d.get("satisfaction") or 0.0), 4),
+                                    "urgency": round(float(d.get("urgency") or 0.0), 4),
+                                    "notes": list(d.get("notes") or [])[:4],
+                                }
+                                for d in r_drv_after.json()
+                                if isinstance(d, dict)
+                            ]
+
+                    cycles_ok = cycles_succeeded == req.run_cycles
+                    checks.append(
+                        VerifyCheckItem(
+                            name="live_cycles",
+                            passed=cycles_ok,
+                            detail=f"{cycles_succeeded}/{req.run_cycles} healthy ({[c.get('outcome') for c in cycle_outcomes]})",
+                        )
+                    )
+                    if not cycles_ok:
+                        error_msg = f"Live cycles check failed ({cycles_succeeded}/{req.run_cycles}): {cycle_outcomes}"
+
+                # 9. Inspect container logs before teardown
+                rc_logs, out_logs, err_logs = await self._maybe_await(
+                    self._docker_fn(["logs", "--tail", "400", container_name])
+                )
+                combined_logs = (out_logs or "") + ("\n" + err_logs if err_logs else "")
+                if rc_logs != 0:
+                    logs_clean = False
+                    log_error_lines = [f"docker logs failed (rc={rc_logs})"]
+                else:
+                    logs_clean, log_error_lines = _scan_logs_for_errors(combined_logs)
+                checks.append(
+                    VerifyCheckItem(
+                        name="container_logs",
+                        passed=logs_clean,
+                        detail="clean (0 tracebacks)" if logs_clean else f"errors={log_error_lines[:2]}",
+                    )
+                )
+                if not logs_clean and not error_msg:
+                    error_msg = f"Container logs contain errors: {log_error_lines[:2]}"
+
+            except Exception as exc:
+                if not error_msg:
+                    error_msg = str(exc)
+            finally:
+                zero_residual, cleanup_errors = await self._teardown_candidate(
+                    container_name=container_name if container_created else "",
+                    db_schema=db_schema,
+                    wt_dir=wt_dir if worktree_created else None,
+                    base_dir=base_dir,
+                )
+                checks.append(
+                    VerifyCheckItem(
+                        name="zero_residual_cleanup",
+                        passed=zero_residual,
+                        detail="clean" if zero_residual else "; ".join(cleanup_errors)[:200],
+                    )
+                )
+
+            all_ok = (
+                startup_ok
+                and api_smoke_ok
+                and constitution_ok
+                and cycles_succeeded == req.run_cycles
+                and logs_clean
+                and zero_residual
+                and error_msg is None
+            )
+            return self._build_response(
+                passed=all_ok,
+                verify_id=verify_id,
+                req=req,
+                resolved_commit=resolved_commit,
+                container_name=container_name,
+                db_schema=db_schema,
+                api_port=api_port,
+                image_rebuild_needed=image_rebuild_needed,
+                startup_ok=startup_ok,
+                api_smoke_ok=api_smoke_ok,
+                constitution_ok=constitution_ok,
+                cycles_attempted=cycles_attempted,
+                cycles_succeeded=cycles_succeeded,
+                cycle_outcomes=cycle_outcomes,
+                drives_snapshot=drives_snapshot,
+                logs_clean=logs_clean,
+                log_error_lines=log_error_lines,
+                zero_residual=zero_residual,
+                cleanup_errors=cleanup_errors,
+                duration_seconds=time.monotonic() - t0,
+                checks=checks,
+                error=error_msg,
+            )
+
+    @staticmethod
+    def _build_response(
+        *,
+        passed: bool,
+        verify_id: str,
+        req: VerifyCandidateRequest,
+        resolved_commit: str,
+        container_name: str,
+        db_schema: str,
+        api_port: int | None,
+        image_rebuild_needed: bool,
+        startup_ok: bool,
+        api_smoke_ok: bool,
+        constitution_ok: bool,
+        cycles_attempted: int,
+        cycles_succeeded: int,
+        cycle_outcomes: list[dict[str, Any]],
+        drives_snapshot: list[dict[str, Any]],
+        logs_clean: bool,
+        log_error_lines: list[str],
+        zero_residual: bool,
+        cleanup_errors: list[str],
+        duration_seconds: float,
+        checks: list[VerifyCheckItem],
+        error: str | None,
+    ) -> VerifyCandidateResponse:
+        status_zh = "✅ 隔离部署实盘验证通过" if passed else "❌ 隔离部署实盘验证失败"
+        summary = (
+            f"{status_zh} | ref={req.git_ref} ({resolved_commit[:12] or 'unresolved'}) | "
+            f"探活={'OK' if startup_ok else 'FAIL'} | API={'OK' if api_smoke_ok else 'FAIL'} | "
+            f"实盘周期={cycles_succeeded}/{req.run_cycles} | 日志={'0异常' if logs_clean else '有异常'} | "
+            f"零残留={'是' if zero_residual else '否'} | 耗时={duration_seconds:.1f}s"
+        )
+        return VerifyCandidateResponse(
+            ok=True,
+            passed=passed,
+            verify_id=verify_id,
+            proposal_key=req.proposal_key,
+            git_ref=req.git_ref,
+            resolved_commit=resolved_commit,
+            container_name=container_name,
+            db_schema=db_schema,
+            api_port=api_port,
+            image_rebuild_needed=image_rebuild_needed,
+            startup_ok=startup_ok,
+            api_smoke_ok=api_smoke_ok,
+            constitution_ok=constitution_ok,
+            cycles_attempted=cycles_attempted,
+            cycles_succeeded=cycles_succeeded,
+            cycle_outcomes=cycle_outcomes,
+            drives_snapshot=drives_snapshot,
+            logs_clean=logs_clean,
+            log_error_lines=log_error_lines,
+            zero_residual=zero_residual,
+            cleanup_errors=cleanup_errors,
+            duration_seconds=round(duration_seconds, 2),
+            checks=checks,
+            summary=summary,
+            error=error,
+        )
+
+
+def create_verifier_app(manager: CandidateVerifierManager) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        sock_p = Path(manager.socket_path)
+        if sock_p.exists():
+            try:
+                os.chmod(sock_p, 0o660)
+            except OSError as exc:
+                logger.warning("verifier.socket_chmod_failed", socket_path=manager.socket_path, error=str(exc))
+        cleanup = await manager.cleanup_orphans()
+        logger.info("verifier.startup_cleanup", result=cleanup.model_dump(mode="json"))
+        yield
+
+    app = FastAPI(title="AOC Host Candidate Verifier", version="5.5.0", lifespan=lifespan)
+
+    def _require_token(x_aoc_verifier_token: str | None = Header(default=None)) -> None:
+        if not manager.auth_token:
+            return
+        if not x_aoc_verifier_token or not secrets.compare_digest(x_aoc_verifier_token, manager.auth_token):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-AOC-Verifier-Token")
+
+    @app.get("/v1/health", response_model=VerifierHealthResponse)
+    async def health() -> VerifierHealthResponse:
+        return await manager.health()
+
+    @app.post(
+        "/v1/verify-candidate",
+        response_model=VerifyCandidateResponse,
+        dependencies=[Depends(_require_token)],
+    )
+    async def verify_candidate(req: VerifyCandidateRequest) -> VerifyCandidateResponse:
+        return await manager.verify_candidate(req)
+
+    @app.post(
+        "/v1/cleanup-orphans",
+        response_model=CleanupOrphansResponse,
+        dependencies=[Depends(_require_token)],
+    )
+    async def cleanup_orphans() -> CleanupOrphansResponse:
+        return await manager.cleanup_orphans()
+
+    return app
+
+
+def main() -> None:
+    import uvicorn
+
+    settings = get_settings()
+    configure_logging(settings.logging.level, settings.logging.json_output)
+
+    socket_path = os.environ.get("AOC_VERIFIER__SOCKET_PATH") or settings.verifier.socket_path
+    repo_root = os.environ.get("AOC_EVOLUTION__REPO_ROOT") or settings.evolution.repo_root
+    instances_root = os.environ.get("AOC_EVOLUTION__INSTANCES_ROOT") or settings.evolution.instances_root
+    docker_image = os.environ.get("AOC_EVOLUTION__DOCKER_IMAGE") or settings.evolution.docker_image
+    docker_network = os.environ.get("AOC_EVOLUTION__DOCKER_NETWORK") or settings.evolution.docker_network
+    auth_token = os.environ.get("AOC_VERIFIER__AUTH_TOKEN") or (
+        settings.verifier.auth_token.get_secret_value()
+        if settings.verifier.auth_token
+        else (settings.api.internal_token.get_secret_value() if settings.api.internal_token else "")
+    )
+    admin_key = settings.api.admin_key.get_secret_value() if settings.api.admin_key else ""
+
+    sock_p = Path(socket_path)
+    sock_p.parent.mkdir(parents=True, exist_ok=True)
+    if sock_p.exists():
+        try:
+            sock_p.unlink()
+        except OSError:
+            pass
+
+    os.umask(0o007)
+    manager = CandidateVerifierManager(
+        socket_path=socket_path,
+        repo_root=repo_root,
+        instances_root=instances_root,
+        docker_image=docker_image,
+        docker_network=docker_network,
+        auth_token=auth_token,
+        admin_key=admin_key,
+    )
+    app = create_verifier_app(manager)
+    bound_sock = bind_uds_socket_0660(socket_path)
+    config = uvicorn.Config(app, log_level=settings.logging.level.lower())
+    server = uvicorn.Server(config)
+    try:
+        asyncio.run(server.serve(sockets=[bound_sock]))
+    finally:
+        try:
+            bound_sock.close()
+        except OSError:
+            pass
+        if sock_p.exists():
+            try:
+                sock_p.unlink()
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()

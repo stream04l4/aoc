@@ -288,6 +288,15 @@ def format_notification_message(payload: dict[str, Any]) -> tuple[str, dict[str,
             f"验证门禁：宪法校验 ✅ · 单元测试 ✅（{str(payload.get('pytest_summary') or '')[:120]}）· 自我审批 ✅",
             f"回滚标签：{payload.get('rollback_tag', '')}",
         ]
+        dv = payload.get("deploy_verification")
+        if isinstance(dv, dict) and dv:
+            dv_icon = "✅" if dv.get("passed") else "❌"
+            dv_cycles = f"{dv.get('cycles_succeeded', 0)}/{dv.get('cycles_attempted', 0)}"
+            lines.append(
+                f"隔离部署实盘验证：{dv_icon}（探活={'OK' if dv.get('startup_ok') else 'FAIL'} · "
+                f"API={'OK' if dv.get('api_smoke_ok') else 'FAIL'} · 实盘周期={dv_cycles} · "
+                f"日志={'0异常' if dv.get('logs_clean') else '有异常'} · 零残留={'是' if dv.get('zero_residual') else '否'}）"
+            )
         if restart_req:
             lines.append(
                 f"🚀 需要你确认合并并重建容器（当前累积 {payload.get('pending_restart_count', 1)} 项待生效改动）：\n"
@@ -301,7 +310,10 @@ def format_notification_message(payload: dict[str, Any]) -> tuple[str, dict[str,
                     [
                         {"text": "⏪ 撤销此次自改", "callback_data": f"self_edit_revert:{pkey}"},
                         {"text": "👀 查看改动 Diff", "callback_data": f"self_edit_diff:{pkey}"},
-                    ]
+                    ],
+                    [
+                        {"text": "🧪 隔离部署复验", "callback_data": f"self_edit_verify:{pkey}"},
+                    ],
                 ]
             }
             if pkey
@@ -691,6 +703,13 @@ def _format_self_edit_status_text(state: dict[str, Any], queue_items: list[dict[
         f"今日自改提交：{state.get('commits_today_count') or 0} | 累计自审通过：{state.get('total_self_approved') or 0} | 拦截：{state.get('total_rejected') or 0}",
         f"待执行自改队列：{len(queue_items)} 项 | 待重建生效提交：{len(pending)} 项",
     ]
+    last_v = state.get("last_verification")
+    if isinstance(last_v, dict) and last_v:
+        v_icon = "✅" if last_v.get("passed") else "❌"
+        lines.append(
+            f"最近隔离实盘验证：{v_icon} {last_v.get('git_ref') or 'evo/auto'} @ {last_v.get('resolved_commit') or ''} "
+            f"(周期={last_v.get('cycles_succeeded', 0)}/{last_v.get('cycles_attempted', 0)}, 零残留={last_v.get('zero_residual')})"
+        )
     if pending:
         lines.append(
             "待重启合入命令：cd /home/ubuntu/aoc && git merge --no-ff evo/auto && sudo docker compose up -d --build --no-deps aoc"
@@ -777,6 +796,8 @@ class TelegramWebhookHandler:
             parts = msg_text.split()
             if parts and parts[0].lower() == "/evo_auto_status":
                 raw_action = "evo_auto_status:primary"
+            elif parts and parts[0].lower() == "/evo_verify":
+                raw_action = f"evo_verify:{parts[1] if len(parts) >= 2 else 'evo/auto'}"
             elif len(parts) >= 2 and parts[0].lower() in {
                 "/approve",
                 "/reject",
@@ -928,6 +949,20 @@ class TelegramWebhookHandler:
                     await self.notifier._post("sendMessage", {"chat_id": chat_id, "text": diff_txt[:3900]})
             return {"ok": True, "kind": "self_edit_diff", "proposal_key": nonce, "diff": diff_txt}
 
+        if action in {"self_edit_verify", "evo_verify"} and nonce and self.self_edit_manager is not None:
+            ref_or_key = nonce
+            vres = await self.self_edit_manager.verify_candidate_ref(
+                proposal_key=ref_or_key if ref_or_key.startswith("evo-") else "manual-verify",
+                git_ref="" if ref_or_key.startswith("evo-") else ref_or_key,
+            )
+            reply_msg = str(vres.get("summary") or f"验证结束: passed={vres.get('passed')}")
+            if self.notifier is not None:
+                if callback_id:
+                    await self.notifier.answer_callback_query(callback_id, reply_msg[:180])
+                if chat_id:
+                    await self.notifier._post("sendMessage", {"chat_id": chat_id, "text": reply_msg[:3900]})
+            return {"ok": True, "kind": "self_edit_verify", "action": action, "result": vres}
+
         if action == "evo_auto_status" and self.self_edit_manager is not None:
             st = await self.self_edit_manager.get_state()
             q_items = await self.self_edit_manager.list_pending_self_edits(limit=5)
@@ -1075,6 +1110,16 @@ class TelegramPoller:
                     if chat_id:
                         await self.notifier._post("sendMessage", {"chat_id": chat_id, "text": diff_txt[:3900]})
                     return {"ok": True, "kind": "self_edit_diff", "proposal_key": nonce.strip(), "diff": diff_txt}
+                if action == "self_edit_verify" and nonce.strip() and self.self_edit_manager is not None:
+                    pkey = nonce.strip()
+                    cb_id = str(cb.get("id") or "")
+                    if cb_id:
+                        await self.notifier.answer_callback_query(cb_id, f"正在启动隔离容器验证 {pkey} ...")
+                    vres = await self.self_edit_manager.verify_candidate_ref(proposal_key=pkey, git_ref="")
+                    reply_txt = str(vres.get("summary") or f"验证完成: passed={vres.get('passed')}")
+                    if chat_id:
+                        await self.notifier._post("sendMessage", {"chat_id": chat_id, "text": reply_txt[:3900]})
+                    return {"ok": True, "kind": "self_edit_verify", "proposal_key": pkey, "result": vres}
                 if action in {"evo_approve", "evo_reject"} and nonce.strip() and self.proposal_manager is not None:
                     approver = f"telegram:{username}({user_id})"
                     try:
@@ -1152,6 +1197,17 @@ class TelegramPoller:
             reply_txt = _format_self_edit_status_text(st, q_items)
             await self.notifier._post("sendMessage", {"chat_id": chat_id, "text": reply_txt[:3900]})
             return {"ok": True, "kind": "self_edit_status", "state": st, "queue_count": len(q_items)}
+
+        if cmd == "/evo_verify" and self.self_edit_manager is not None:
+            ref = parts[1].strip() if len(parts) >= 2 else "evo/auto"
+            await self.notifier._post("sendMessage", {"chat_id": chat_id, "text": f"🧪 正在隔离部署并实盘验证 {ref} ..."})
+            vres = await self.self_edit_manager.verify_candidate_ref(
+                proposal_key=ref if ref.startswith("evo-") else "manual-verify",
+                git_ref="" if ref.startswith("evo-") else ref,
+            )
+            reply_txt = str(vres.get("summary") or f"验证结束: passed={vres.get('passed')}")
+            await self.notifier._post("sendMessage", {"chat_id": chat_id, "text": reply_txt[:3900]})
+            return {"ok": True, "kind": "self_edit_verify_cmd", "git_ref": ref, "result": vres}
 
         if len(parts) >= 2 and cmd == "/evo_auto_revert" and self.self_edit_manager is not None:
             pkey = parts[1].strip()

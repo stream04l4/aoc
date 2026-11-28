@@ -150,6 +150,11 @@ class SelfEditManager:
         pytest_timeout_seconds: int = 180,
         llm_review_enabled: bool = True,
         pytest_runner_fn: Callable[[Path], Awaitable[tuple[bool, str]] | tuple[bool, str]] | None = None,
+        candidate_verifier: Any = None,
+        deploy_verify_enabled: bool = False,
+        deploy_verify_required: bool = True,
+        deploy_verify_cycles: int = 1,
+        deploy_verify_timeout_seconds: int = 240,
     ) -> None:
         self.evo_repo = evo_repo
         self.state_repo = state_repo
@@ -169,6 +174,11 @@ class SelfEditManager:
         self.pytest_timeout_seconds = max(15, int(pytest_timeout_seconds))
         self.llm_review_enabled = bool(llm_review_enabled)
         self.pytest_runner_fn = pytest_runner_fn
+        self.candidate_verifier = candidate_verifier
+        self.deploy_verify_enabled = bool(deploy_verify_enabled)
+        self.deploy_verify_required = bool(deploy_verify_required)
+        self.deploy_verify_cycles = max(0, min(3, int(deploy_verify_cycles)))
+        self.deploy_verify_timeout_seconds = max(60, min(420, int(deploy_verify_timeout_seconds)))
 
     def _worktrees_base_dir(self) -> Path:
         base = (self.workspace_root / "self-edit").resolve()
@@ -826,6 +836,39 @@ class SelfEditManager:
             parent_commit = base_commit or self._git(wt_path, "rev-parse", "HEAD~1", check=True).stdout.strip()
             rollback_tag = f"evo-rollback-{prop['proposal_key']}"
 
+            # Verify candidate in isolated host container before advancing evo/auto when enabled
+            deploy_verification: dict[str, Any] | None = None
+            if self.deploy_verify_enabled and self.candidate_verifier is not None:
+                deploy_verification = await self.verify_candidate_ref(
+                    proposal_key=prop["proposal_key"],
+                    git_ref=new_commit,
+                    cycle_id=cycle_id,
+                )
+                if not deploy_verification.get("passed") and self.deploy_verify_required:
+                    v_err = str(deploy_verification.get("error") or deploy_verification.get("summary") or "deploy_verify_failed")
+                    viols = [f"deploy_verify_failed: {v_err[:200]}"]
+                    await self.evo_repo.update_proposal(
+                        prop["id"],
+                        stage=ProposalStage.STAGE1_FAILED.value,
+                        stage1_report={"passed": False, "violations": viols},
+                    )
+                    await self._record_rejection(
+                        prop["proposal_key"],
+                        changed_files,
+                        viols,
+                        "DEPLOY_VERIFY_FAILED",
+                        cycle_id,
+                    )
+                    return {
+                        "ok": False,
+                        "committed": False,
+                        "stage": "DEPLOY_VERIFY_FAILED",
+                        "proposal_key": prop["proposal_key"],
+                        "changed_files": changed_files,
+                        "violations": viols,
+                        "deploy_verification": deploy_verification,
+                    }
+
             self._git(self.repo_root, "branch", "-f", target_branch, new_commit, check=True)
             self._git(self.repo_root, "tag", "-f", rollback_tag, parent_commit, check=True)
 
@@ -839,6 +882,7 @@ class SelfEditManager:
                 "restart_required": restart_required,
                 "pytest_summary": pytest_summary,
                 "review_summary": review_summary,
+                "deploy_verification": deploy_verification,
             }
             await self.evo_repo.update_proposal(prop["id"], genome_delta=final_delta)
 
@@ -872,6 +916,7 @@ class SelfEditManager:
                         "rollback_tag": rollback_tag,
                         "changed_files": changed_files,
                         "restart_required": True,
+                        "deploy_verified": bool(deploy_verification and deploy_verification.get("passed")),
                         "committed_at": now.isoformat(),
                     }
                 )
@@ -911,6 +956,7 @@ class SelfEditManager:
                 "rollback_tag": rollback_tag,
                 "restart_required": restart_required,
                 "pending_restart_count": len(pending_commits),
+                "deploy_verification": deploy_verification,
                 "rebuild_command": f"cd /home/ubuntu/aoc && git merge --no-ff {target_branch} && sudo docker compose up -d --build --no-deps aoc",
             }
             await self.state_repo.enqueue_outbox_event(
@@ -939,6 +985,7 @@ class SelfEditManager:
                 "changed_lines": changed_lines,
                 "restart_required": restart_required,
                 "pytest_summary": pytest_summary,
+                "deploy_verification": deploy_verification,
                 "diff_preview": unified_diff[:2000],
             }
         finally:
@@ -1170,6 +1217,100 @@ class SelfEditManager:
             "new_tip": new_tip[:12],
             "pending_restart": any(bool(c.get("restart_required")) for c in remaining),
         }
+
+    async def verify_candidate_ref(
+        self,
+        *,
+        proposal_key: str = "manual-verify",
+        git_ref: str = "",
+        run_cycles: int | None = None,
+        timeout_seconds: int | None = None,
+        seed_topic: bool = True,
+        cycle_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
+        """Deploy and smoke-test a git commit/branch via the isolated Host Candidate Verifier."""
+        if self.candidate_verifier is None:
+            return {
+                "ok": False,
+                "passed": False,
+                "proposal_key": proposal_key,
+                "git_ref": git_ref or self.target_branch,
+                "error": "candidate_verifier_not_configured",
+                "summary": "❌ 未配置宿主机隔离部署验证服务",
+            }
+        from app.verifier.protocol import VerifyCandidateRequest
+
+        eff_ref = (git_ref or "").strip()
+        if not eff_ref and proposal_key and proposal_key != "manual-verify":
+            prop_lookup = await self.proposal_manager.resolve_proposal(proposal_key)
+            if prop_lookup and isinstance(prop_lookup.get("genome_delta"), dict):
+                eff_ref = str(prop_lookup["genome_delta"].get("commit_sha") or "").strip()
+        eff_ref = eff_ref or self.target_branch
+        eff_cycles = self.deploy_verify_cycles if run_cycles is None else max(0, min(3, int(run_cycles)))
+        eff_timeout = (
+            self.deploy_verify_timeout_seconds
+            if timeout_seconds is None
+            else max(60, min(420, int(timeout_seconds)))
+        )
+        req = VerifyCandidateRequest(
+            proposal_key=proposal_key or "manual-verify",
+            git_ref=eff_ref,
+            run_cycles=eff_cycles,
+            timeout_seconds=eff_timeout,
+            seed_topic=seed_topic,
+        )
+        try:
+            resp = await self.candidate_verifier.verify_candidate(req)
+            result = resp.model_dump(mode="json")
+        except Exception as exc:
+            result = {
+                "ok": False,
+                "passed": False,
+                "proposal_key": req.proposal_key,
+                "git_ref": req.git_ref,
+                "error": str(exc)[:300],
+                "summary": f"❌ 宿主机隔离验证服务调用失败: {str(exc)[:180]}",
+                "verified_at": utcnow().isoformat(),
+            }
+
+        compact_summary = {
+            "passed": bool(result.get("passed")),
+            "verify_id": result.get("verify_id"),
+            "proposal_key": req.proposal_key,
+            "git_ref": req.git_ref,
+            "resolved_commit": str(result.get("resolved_commit") or "")[:12],
+            "startup_ok": bool(result.get("startup_ok")),
+            "api_smoke_ok": bool(result.get("api_smoke_ok")),
+            "constitution_ok": bool(result.get("constitution_ok")),
+            "cycles_attempted": int(result.get("cycles_attempted") or 0),
+            "cycles_succeeded": int(result.get("cycles_succeeded") or 0),
+            "cycle_outcomes": list(result.get("cycle_outcomes") or []),
+            "logs_clean": bool(result.get("logs_clean")),
+            "zero_residual": bool(result.get("zero_residual")),
+            "duration_seconds": float(result.get("duration_seconds") or 0.0),
+            "image_rebuild_needed": bool(result.get("image_rebuild_needed")),
+            "summary": str(result.get("summary") or "")[:300],
+            "error": result.get("error"),
+            "verified_at": result.get("verified_at") or utcnow().isoformat(),
+        }
+        await self._update_state({"last_verification": compact_summary})
+
+        if proposal_key and proposal_key != "manual-verify":
+            try:
+                prop = await self.proposal_manager.resolve_proposal(proposal_key)
+                if prop is not None:
+                    await self.evo_repo.update_proposal(prop["id"], arena_result=compact_summary)
+            except Exception as exc:
+                logger.warning("self_edit.update_proposal_verify_failed", proposal_key=proposal_key, error=str(exc))
+
+        await self.state_repo.log_event(
+            "self_edit.candidate_verified" if compact_summary["passed"] else "self_edit.candidate_verify_failed",
+            level="info" if compact_summary["passed"] else "warning",
+            message=compact_summary["summary"] or f"Candidate deploy verification ({req.proposal_key})",
+            payload=compact_summary,
+            cycle_id=cycle_id,
+        )
+        return result
 
     async def get_diff_summary(self, proposal_key: str) -> str:
         clean_key = str(proposal_key or "").strip()

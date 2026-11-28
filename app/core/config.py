@@ -276,6 +276,20 @@ class KernelV3Settings(BaseModel):
     self_edit_max_loc_delta: int = 600
     self_edit_pytest_timeout_seconds: int = 180
     self_edit_llm_review_enabled: bool = True
+    # V5.5: Controlled isolated candidate deployment & live verification (Scheme A)
+    self_edit_deploy_verify_enabled: bool = False
+    self_edit_deploy_verify_required: bool = True
+    self_edit_deploy_verify_cycles: int = 1
+    self_edit_deploy_verify_timeout_seconds: int = 240
+
+
+class VerifierSettings(BaseModel):
+    """V5.5 Host Candidate Verifier UDS client settings."""
+
+    enabled: bool = False
+    socket_path: str = "/run/aoc-verifier/verifier.sock"
+    auth_token: SecretStr | None = None
+    timeout_seconds: float = 300.0
 
 
 class EvolutionSettings(BaseModel):
@@ -369,6 +383,7 @@ class Settings(BaseSettings):
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     lifecycle: LifecycleSettings = Field(default_factory=LifecycleSettings)
     runner: RunnerSettings = Field(default_factory=RunnerSettings)
+    verifier: VerifierSettings = Field(default_factory=VerifierSettings)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
     telegram: TelegramSettings = Field(default_factory=TelegramSettings)
     kernel_v3: KernelV3Settings = Field(default_factory=KernelV3Settings)
