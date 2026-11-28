@@ -23,7 +23,7 @@ class CandidateVerifierClient:
         self,
         socket_path: str = "/run/aoc-verifier/verifier.sock",
         auth_token: str = "",
-        timeout_seconds: float = 300.0,
+        timeout_seconds: float = 420.0,
     ) -> None:
         self.socket_path = socket_path
         self.auth_token = auth_token
@@ -56,7 +56,7 @@ class CandidateVerifierClient:
             ) from exc
 
     async def verify_candidate(self, req: VerifyCandidateRequest) -> VerifyCandidateResponse:
-        eff_timeout = max(self.timeout_seconds, float(req.timeout_seconds) + 45.0)
+        eff_timeout = max(self.timeout_seconds, float(req.timeout_seconds) + 60.0)
         try:
             async with self._make_client(timeout_seconds=eff_timeout) as client:
                 r = await client.post("/v1/verify-candidate", json=req.model_dump(mode="json"))
