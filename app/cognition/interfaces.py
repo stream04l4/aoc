@@ -7,8 +7,10 @@ or agent execution handles.
 
 from __future__ import annotations
 
+import math
+import time
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, Callable
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -503,3 +505,237 @@ class BrainInterface(ABC):
             risk_level="low",
             summary_zh=context.title or "通过确定性校验与测试",
         )
+
+
+# ---------------------------------------------------------------------------
+# Bounded, rollback-able LLM output protection (V5.4 self-edit evo-g1-9f46b381)
+# Unified guard for the goal / plan / research structured LLM calls.
+# Pure + deterministic: no DB, no policy, no permissions, no affect mutation.
+# ---------------------------------------------------------------------------
+
+OUTPUT_PROTECTION_OPERATIONS: frozenset[str] = frozenset({"generate_goal", "plan", "brain_research"})
+
+OUTPUT_PROTECTION_FALLBACK_REASON = (
+    "output_protection_fallback: degraded deterministic output after repeated LLM output failures"
+)
+
+_OUTPUT_LENGTH_RULE = (
+    "OUTPUT PROTECTION RULE: The response MUST be ONE complete, untruncated, compact JSON object "
+    "(no markdown fences, no prose). Keep the total response within {limit} characters."
+)
+
+# Text fields that must stay bounded on each protected operation (output length cap)
+_PROTECTED_OUTPUT_TEXT_FIELDS: dict[str, tuple[str, ...]] = {
+    "generate_goal": ("title", "description", "rationale"),
+    "plan": ("objective", "description", "expected_output", "rationale"),
+    "brain_research": ("synthesis_markdown", "human_brief"),
+}
+
+
+class OutputProtectionConfig(BaseModel):
+    """Rollback-able switch and bounds for unified LLM output protection.
+
+    ``enabled=False`` fully restores the original (unprotected) call path.
+    """
+
+    enabled: bool = True
+    # Bounded prompt-shortening retries on empty/truncated outputs (initial call + retries)
+    max_shorten_retries: int = 2
+    # Multiplicative prompt/payload shrink ratio applied per retry
+    shorten_ratio: float = 0.7
+    # Soft cap for serialized output length (over-length fields get truncated)
+    max_output_chars: int = 8000
+    # Consecutive protected-call failures per operation that trip the fallback breaker
+    failure_breaker_threshold: int = 3
+    # Seconds until the breaker auto-resets (<= 0: stays open until success or manual reset)
+    breaker_reset_seconds: float = 1800.0
+
+    @field_validator("max_shorten_retries")
+    @classmethod
+    def _clamp_retries(cls, v: int) -> int:
+        return max(0, min(int(v), 2))
+
+    @field_validator("shorten_ratio")
+    @classmethod
+    def _clamp_ratio(cls, v: float) -> float:
+        return min(max(float(v), 0.1), 1.0)
+
+    @field_validator("max_output_chars")
+    @classmethod
+    def _clamp_max_chars(cls, v: int) -> int:
+        return max(512, int(v))
+
+    @field_validator("failure_breaker_threshold")
+    @classmethod
+    def _clamp_threshold(cls, v: int) -> int:
+        return max(1, int(v))
+
+
+def with_output_length_rule(system_prompt: str, max_chars: int) -> str:
+    """Append the compact/complete-JSON length rule to a protected system prompt (idempotent)."""
+    rule = _OUTPUT_LENGTH_RULE.format(limit=max(512, int(max_chars)))
+    prompt = system_prompt or ""
+    if _OUTPUT_LENGTH_RULE not in prompt:
+        prompt = f"{prompt}\n{rule}" if prompt else rule
+    return prompt
+
+
+def shorten_prompt(prompt: str, ratio: float = 0.7) -> str:
+    """Deterministically shrink a system prompt (keep head + tail) for a bounded retry."""
+    text = prompt or ""
+    ratio = min(max(float(ratio), 0.05), 1.0)
+    budget = max(160, int(len(text) * ratio))
+    if len(text) <= budget:
+        return text
+    head_budget = int(budget * 0.7)
+    tail_budget = budget - head_budget
+    return text[:head_budget] + "\n...[prompt shortened by output protection]...\n" + text[-tail_budget:]
+
+
+def shorten_payload(payload: Any, ratio: float = 0.7, max_field_chars: int = 2048) -> Any:
+    """Deterministically shrink a user payload: trim lists and cap long string fields."""
+    ratio = min(max(float(ratio), 0.05), 1.0)
+    max_field_chars = max(64, int(max_field_chars))
+    if isinstance(payload, dict):
+        return {key: shorten_payload(value, ratio, max_field_chars) for key, value in payload.items()}
+    if isinstance(payload, list):
+        if not payload:
+            return []
+        keep = max(1, math.ceil(len(payload) * ratio))
+        return [shorten_payload(item, ratio, max_field_chars) for item in payload[:keep]]
+    if isinstance(payload, str):
+        if len(payload) <= max_field_chars:
+            return payload
+        return payload[: max(0, max_field_chars - 16)] + "...[shortened]"
+    return payload
+
+
+def detect_raw_text_defect(raw_text: str) -> str | None:
+    """Detect empty / unbalanced (unclosed JSON, truncated) raw LLM text.
+
+    Returns ``'empty'``, ``'truncated'`` or ``None`` when a balanced top-level object exists.
+    """
+    text = (raw_text or "").strip()
+    if not text:
+        return "empty"
+    start = text.find("{")
+    if start == -1:
+        return "empty"
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return None
+    return "truncated"
+
+
+def classify_llm_output_defect(error_text: str) -> str:
+    """Classify an exhausted-retry error message into empty_content | truncated | schema_mismatch."""
+    low = str(error_text or "").lower()
+    if "expecting value: line 1 column 1" in low:
+        return "empty_content"
+    if any(
+        marker in low
+        for marker in (
+            "unterminated string",
+            "expecting ',' delimiter",
+            "expecting property name",
+            "eof while parsing",
+        )
+    ):
+        return "truncated"
+    return "schema_mismatch"
+
+
+def enforce_output_length(result: Any, operation: str, max_chars: int) -> Any:
+    """Truncate over-long protected text fields so the serialized output stays bounded."""
+    if result is None or not hasattr(result, "model_copy"):
+        return result
+    max_chars = max(64, int(max_chars))
+    update: dict[str, Any] = {}
+    for field_name in _PROTECTED_OUTPUT_TEXT_FIELDS.get(operation, ()):
+        value = getattr(result, field_name, None)
+        if isinstance(value, str) and len(value) > max_chars:
+            update[field_name] = value[: max_chars - 16] + "...[truncated]"
+    if not update:
+        return result
+    return result.model_copy(update=update)
+
+
+class OutputProtector:
+    """Per-operation bounded failure accounting + fallback breaker for protected LLM outputs."""
+
+    def __init__(self, config: OutputProtectionConfig | None = None) -> None:
+        self.config = config or OutputProtectionConfig()
+        self._consecutive_failures: dict[str, int] = {}
+        self._breaker_open_at: dict[str, float] = {}
+        self.retries_used: dict[str, int] = {}
+        self.defect_counts: dict[str, dict[str, int]] = {}
+
+    @property
+    def enabled(self) -> bool:
+        return self.config.enabled
+
+    def is_broken(self, operation: str) -> bool:
+        if not self.enabled:
+            return False
+        opened_at = self._breaker_open_at.get(operation)
+        if opened_at is None:
+            return False
+        if self.config.breaker_reset_seconds <= 0:
+            return True
+        return (time.monotonic() - opened_at) < self.config.breaker_reset_seconds
+
+    def record_defect(self, operation: str, defect: str) -> None:
+        bucket = self.defect_counts.setdefault(operation, {})
+        bucket[defect] = bucket.get(defect, 0) + 1
+
+    def count_retry(self, operation: str) -> None:
+        """Count one executed (shortened) retry for the operation."""
+        self.retries_used[operation] = self.retries_used.get(operation, 0) + 1
+
+    def on_success(self, operation: str) -> None:
+        self._consecutive_failures[operation] = 0
+        self._breaker_open_at.pop(operation, None)
+
+    def on_failure(self, operation: str) -> bool:
+        """Record one failed protected call; returns True once the breaker trips."""
+        cur = self._consecutive_failures.get(operation, 0) + 1
+        self._consecutive_failures[operation] = cur
+        if cur >= max(1, int(self.config.failure_breaker_threshold)) and not self.is_broken(operation):
+            self._breaker_open_at[operation] = time.monotonic()
+        return self.is_broken(operation)
+
+    def reset(self, operation: str | None = None) -> None:
+        if operation is None:
+            self._consecutive_failures.clear()
+            self._breaker_open_at.clear()
+        else:
+            self._consecutive_failures.pop(operation, None)
+            self._breaker_open_at.pop(operation, None)
+
+    def snapshot(self) -> dict[str, Any]:
+        ops = set(self._consecutive_failures) | set(self._breaker_open_at)
+        return {
+            "enabled": self.enabled,
+            "consecutive_failures": dict(self._consecutive_failures),
+            "breaker_open": {op: self.is_broken(op) for op in ops},
+            "retries_used": dict(self.retries_used),
+            "defect_counts": {op: dict(counts) for op, counts in self.defect_counts.items()},
+        }

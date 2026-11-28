@@ -17,7 +17,7 @@ from typing import Any, Sequence
 from pydantic import BaseModel, Field
 
 from app.agents.registry import AgentRegistry
-from app.cognition.interfaces import ActionPlan
+from app.cognition.interfaces import ActionPlan, OutputProtectionConfig
 from app.core.enums import PermissionLevel
 from app.governance.interfaces import BudgetStatus, PolicyVerdict
 from app.orchestration.orchestrator import compute_plan_hash
@@ -303,3 +303,102 @@ class ActionPreflight:
             checked_at=now,
             notes=notes,
         )
+
+
+# ---------------------------------------------------------------------------
+# Unified LLM output protection gates (V5.4 self-edit evo-g1-9f46b381)
+# Deterministic, zero-LLM pre/post checks for the protected goal/plan/research
+# outputs. Pure validation: never mutates policy, permissions, or affect.
+# ---------------------------------------------------------------------------
+
+
+def sanitize_output_protection_config(raw: Any) -> OutputProtectionConfig:
+    """Fail-closed deterministic sanitizer for the output-protection switch & bounds.
+
+    Any unrecognized/invalid input falls back to the safe default configuration
+    (protection enabled, bounded retries, breaker armed).
+    """
+    if raw is None:
+        return OutputProtectionConfig()
+    try:
+        if isinstance(raw, OutputProtectionConfig):
+            return OutputProtectionConfig.model_validate(raw.model_dump())
+        if isinstance(raw, dict):
+            return OutputProtectionConfig.model_validate(raw)
+    except Exception:
+        pass
+    return OutputProtectionConfig()
+
+
+# Required non-empty text fields per protected operation (only enforced while
+# the operation declares it will act/execute, so legitimate no-ops pass)
+_PROTECTED_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "generate_goal": ("title",),
+    "plan": ("objective",),
+    "brain_research": ("synthesis_markdown",),
+}
+_PROTECTED_ACTION_FLAG: dict[str, str | None] = {
+    "generate_goal": "should_act",
+    "plan": "should_execute",
+    "brain_research": None,
+}
+
+
+def protected_output_preflight(
+    operation: str,
+    result: Any,
+    config: OutputProtectionConfig | None = None,
+) -> PreflightResult:
+    """Deterministic zero-LLM quality gate for protected goal/plan/research outputs.
+
+    Decision is ``ACCEPT`` (healthy), ``DEGRADED`` (empty required field or
+    over-length output; codes: PROTECTED_OUTPUT_EMPTY / PROTECTED_OUTPUT_OVERLENGTH),
+    or ``REJECT`` (fail-closed internal error).
+    """
+    now = utcnow()
+    try:
+        return _protected_output_preflight_inner(operation, result, config, now)
+    except Exception as exc:  # pragma: no cover - defensive fail-closed net
+        return PreflightResult(
+            decision="REJECT",
+            reason_codes=["PREFLIGHT_INTERNAL_ERROR"],
+            checked_at=now,
+            notes=[f"Fail-closed output-protection exception: {exc}"],
+        )
+
+
+def _protected_output_preflight_inner(
+    operation: str,
+    result: Any,
+    config: OutputProtectionConfig | None,
+    now: datetime,
+) -> PreflightResult:
+    if operation not in _PROTECTED_REQUIRED_FIELDS or not isinstance(result, BaseModel):
+        return PreflightResult(
+            decision="ACCEPT",
+            checked_at=now,
+            notes=["operation not under output protection"],
+        )
+    cfg = config or OutputProtectionConfig()
+    reason_codes: list[str] = []
+
+    flag_field = _PROTECTED_ACTION_FLAG.get(operation)
+    active = bool(getattr(result, flag_field, True)) if flag_field else True
+    if active:
+        for field_name in _PROTECTED_REQUIRED_FIELDS[operation]:
+            if not str(getattr(result, field_name, "") or "").strip():
+                reason_codes.append(f"PROTECTED_OUTPUT_EMPTY:{field_name}")
+                break
+
+    serialized = result.model_dump_json()
+    if len(serialized) > max(1, int(cfg.max_output_chars)):
+        reason_codes.append("PROTECTED_OUTPUT_OVERLENGTH")
+
+    if reason_codes:
+        return PreflightResult(
+            decision="DEGRADED",
+            reason_codes=list(dict.fromkeys(reason_codes)),
+            checked_at=now,
+            notes=reason_codes,
+        )
+    return PreflightResult(decision="ACCEPT", checked_at=now)
