@@ -26,6 +26,7 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import quote_plus
 
 import httpx
+import yaml
 from fastapi import Depends, FastAPI, Header, HTTPException
 from sqlalchemy import text
 
@@ -104,6 +105,20 @@ def _scan_logs_for_errors(logs_text: str) -> tuple[bool, list[str]]:
             if len(bad_lines) >= 8:
                 break
     return len(bad_lines) == 0, bad_lines
+
+
+def _write_staging_agents_yaml(src_agents_yaml: Path, dst_path: Path) -> Path:
+    """Write an ephemeral staging agents.yaml with all CLI agents disabled and MCP servers intact."""
+    loaded = yaml.safe_load(src_agents_yaml.read_text(encoding="utf-8"))
+    data: dict[str, Any] = dict(loaded) if isinstance(loaded, dict) else {}
+    agents_list = data.get("agents")
+    if isinstance(agents_list, list):
+        data["agents"] = [
+            {**entry, "enabled": False} if isinstance(entry, dict) else entry
+            for entry in agents_list
+        ]
+    dst_path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return dst_path
 
 
 class CandidateVerifierManager:
@@ -279,6 +294,7 @@ class CandidateVerifierManager:
         wt_dir: Path,
         ws_dir: Path,
         api_port: int,
+        staging_agents_yaml: Path | None = None,
     ) -> list[str]:
         """Construct ephemeral, non-privileged `docker run` arguments reusing parent image."""
         if not is_valid_verify_container(container_name):
@@ -315,6 +331,12 @@ class CandidateVerifierManager:
                 f"{wt_dir / 'app'}:/app/app:ro",
                 "-v",
                 f"{wt_dir / 'config'}:/app/config:ro",
+            ]
+        )
+        if staging_agents_yaml is not None:
+            args.extend(["-v", f"{staging_agents_yaml}:/app/config/agents.yaml:ro"])
+        args.extend(
+            [
                 "-v",
                 f"{wt_dir / 'migrations'}:/app/migrations:ro",
                 "-v",
@@ -638,6 +660,11 @@ class CandidateVerifierManager:
                     error_msg = f"Missing constitutional files in candidate: {missing_const}"
                     raise RuntimeError(error_msg)
 
+                staging_agents_yaml: Path | None = None
+                src_agents = wt_dir / "config" / "agents.yaml"
+                if src_agents.is_file():
+                    staging_agents_yaml = _write_staging_agents_yaml(src_agents, base_dir / "agents.staging.yaml")
+
                 # 5. Allocate local port and launch isolated candidate container
                 api_port = int(self._port_allocator_fn(self.port_start, self.port_end))
                 docker_args = self.build_docker_run_args(
@@ -647,6 +674,7 @@ class CandidateVerifierManager:
                     wt_dir=wt_dir,
                     ws_dir=ws_dir,
                     api_port=api_port,
+                    staging_agents_yaml=staging_agents_yaml,
                 )
                 rc_run, _, err_run = await self._maybe_await(self._docker_fn(docker_args))
                 if rc_run != 0:
@@ -719,23 +747,41 @@ class CandidateVerifierManager:
                     # 8. Execute bounded live autonomous cycle(s)
                     if req.run_cycles > 0:
                         if req.seed_topic:
-                            await client.post(
-                                f"{base_url}/world",
-                                headers=headers,
-                                json={
-                                    "kind": "knowledge_topic",
-                                    "key": f"verify:staging_smoke_{hex8}",
-                                    "value": {
-                                        "title": "Candidate Staging Smoke Check: verify bounded structured reasoning",
-                                        "summary": "Safe read-only brain_research verification topic for candidate deploy test.",
-                                        "domain": "systems",
+                            seed_topics = [
+                                (
+                                    f"verify:staging_smoke_{hex8}_1",
+                                    "Candidate Staging Smoke: Structured LLM Output Reliability",
+                                    "Safe read-only brain_research verification topic on structured JSON output validation and retry bounds.",
+                                ),
+                                (
+                                    f"verify:staging_smoke_{hex8}_2",
+                                    "Candidate Staging Smoke: Bounded Autonomous Agent Verification",
+                                    "Safe read-only brain_research verification topic on isolated container staging checks.",
+                                ),
+                                (
+                                    f"verify:staging_smoke_{hex8}_3",
+                                    "Candidate Staging Smoke: Async PostgreSQL Schema Isolation",
+                                    "Safe read-only brain_research verification topic on ephemeral schema isolation and cleanup.",
+                                ),
+                            ]
+                            for s_key, s_title, s_summary in seed_topics:
+                                await client.post(
+                                    f"{base_url}/world",
+                                    headers=headers,
+                                    json={
+                                        "kind": "knowledge_topic",
+                                        "key": s_key,
+                                        "value": {
+                                            "title": s_title,
+                                            "summary": s_summary,
+                                            "domain": "systems",
+                                        },
+                                        "status": "open",
+                                        "source": "candidate_verifier",
+                                        "is_simulated": False,
+                                        "wake": False,
                                     },
-                                    "status": "open",
-                                    "source": "candidate_verifier",
-                                    "is_simulated": False,
-                                    "wake": False,
-                                },
-                            )
+                                )
 
                         for idx in range(req.run_cycles):
                             remaining = max(15.0, float(req.timeout_seconds) - (time.monotonic() - t0) - 10.0)
@@ -753,12 +799,23 @@ class CandidateVerifierManager:
                             c_data = c_resp.json()
                             outcome = str(c_data.get("outcome") or "UNKNOWN").upper()
                             dec = c_data.get("decision") if isinstance(c_data.get("decision"), dict) else {}
-                            entry = {
+                            entry: dict[str, Any] = {
                                 "cycle_idx": idx + 1,
                                 "outcome": outcome,
                                 "selected_drive": dec.get("selected_drive"),
                                 "seconds": c_data.get("seconds"),
                             }
+                            exec_sum = (
+                                c_data.get("execution_summary")
+                                if isinstance(c_data.get("execution_summary"), dict)
+                                else {}
+                            )
+                            if exec_sum.get("assigned_agent"):
+                                entry["assigned_agent"] = exec_sum.get("assigned_agent")
+                            sc = c_data.get("state_changes") if isinstance(c_data.get("state_changes"), dict) else {}
+                            err_note = c_data.get("error") or sc.get("error")
+                            if err_note:
+                                entry["error"] = str(err_note)[:200]
                             cycle_outcomes.append(entry)
                             if outcome in _HEALTHY_CYCLE_OUTCOMES:
                                 cycles_succeeded += 1

@@ -385,8 +385,12 @@ async def run_v5_soak_check(
             for p in inst_path.iterdir()
             if p.is_dir() and p.name not in {"snapshots", "l2-worktrees", "self-edit"}
         )
+    include_host_workspaces = inst_path == Path("/home/ubuntu/aoc-instances").resolve()
+    l2_roots = [inst_path / "l2-worktrees"]
+    if include_host_workspaces:
+        l2_roots.append(Path("/home/ubuntu/aoc-workspaces/l2-worktrees"))
     orphan_l2_worktrees: list[str] = []
-    for l2_root in (inst_path / "l2-worktrees", Path("/home/ubuntu/aoc-workspaces/l2-worktrees")):
+    for l2_root in l2_roots:
         if l2_root.is_dir():
             for p in sorted(l2_root.iterdir()):
                 if p.is_dir() and p.name != "approved":
@@ -397,8 +401,11 @@ async def run_v5_soak_check(
         checks["v5_3_observability"]["orphan_l2_worktrees"] = orphan_l2_worktrees
         if orphan_l2_worktrees:
             checks["v5_3_observability"]["ok"] = False
+    se_roots = [inst_path / "self-edit"]
+    if include_host_workspaces:
+        se_roots.append(Path("/home/ubuntu/aoc-workspaces/self-edit"))
     orphan_se_worktrees: list[str] = []
-    for se_root in (inst_path / "self-edit", Path("/home/ubuntu/aoc-workspaces/self-edit")):
+    for se_root in se_roots:
         if se_root.is_dir():
             for p in sorted(se_root.iterdir()):
                 if p.is_dir() and str(p.resolve()) not in active_task_workspaces:
