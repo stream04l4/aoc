@@ -8,6 +8,7 @@ permissions, governance configs, or external agent runners.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from typing import Any
 
 from app.cognition.context_compactor import (
@@ -68,6 +69,7 @@ from app.cognition.preflight import (
     protect_plan_output,
 )
 from app.core.enums import PermissionLevel
+from app.drives.arbitration import CODE_EXECUTION_MODES, derive_code_execution_timeout
 from app.drives.interfaces import DriveState
 from app.perception.interfaces import Observation
 from app.perception.world.security import wrap_untrusted_world_event
@@ -199,6 +201,33 @@ def _timeout_degraded_action_plan(goal_title: str, report: OutputGuardReport) ->
         rationale=f"plan-generation degraded after bounded timeout retries ({_TIMEOUT_REASON_CODE})",
         output_guard=_TIMEOUT_REASON_CODE,
     )
+
+
+def _budget_capped_plan_timeout(plan_obj: ActionPlan, budget_remaining: Any) -> ActionPlan:
+    """Deterministically cap a code-execution plan's timeout by the read-only remaining budget.
+
+    A fresh budget (nothing used today) leaves the LLM-chosen timeout untouched; as the
+    daily task/token budget drains, the timeout shrinks linearly toward a minimum viable
+    window so a nearly exhausted budget never launches a long-running external agent.
+    Brain-research fallbacks and empty budget snapshots pass through unchanged.
+    Never raises.
+    """
+    if plan_obj.execution_mode not in CODE_EXECUTION_MODES or plan_obj.timeout_seconds <= 0:
+        return plan_obj
+    if not isinstance(budget_remaining, Mapping):
+        return plan_obj
+    try:
+        capped = derive_code_execution_timeout(
+            budget_remaining,
+            base_timeout_seconds=plan_obj.timeout_seconds,
+            min_timeout_seconds=120,
+            max_timeout_seconds=600,
+        )
+    except Exception:
+        return plan_obj
+    if capped < plan_obj.timeout_seconds:
+        return plan_obj.model_copy(update={"timeout_seconds": int(capped)})
+    return plan_obj
 
 
 class CognitionBrain(BrainInterface):
@@ -714,6 +743,7 @@ class CognitionBrain(BrainInterface):
                     report.verdict = plan_obj.output_guard
             else:
                 plan_obj = protect_plan_output(candidate, goal_title=goal_title, report=report)
+                plan_obj = _budget_capped_plan_timeout(plan_obj, context.budget_remaining)
             report.consecutive_failures = self._record_guard_outcome(
                 "plan", plan_obj.output_guard in _GUARD_FAILURE_VERDICTS
             )

@@ -352,10 +352,102 @@ class TimeoutRerouteDecision(BaseModel):
     # and the cap that bound them (0 when no ledger/limit was applied)
     prior_reroutes: int = 0
     reroute_cap: int = 0
+    # budget-derived code-execution timeout cap applied to this decision (0 = no budget cap)
+    budget_timeout_seconds: int = 0
 
 
 def _clamp_reroute_timeout(value: float | int, cfg: TimeoutRerouteConfig) -> int:
     return max(int(cfg.min_timeout_seconds), min(int(cfg.max_timeout_seconds), int(value)))
+
+
+# ---------------------------------------------------------------------------
+# Budget-derived code-execution timeout (deterministic, additive, never raises).
+#
+# The task's *remaining* governance budget shrinks the code-execution timeout:
+# a fully fresh budget keeps the base window, a draining budget shrinks it
+# linearly down to a minimum viable floor, and an already-denied budget fails
+# closed to the minimum. Used by the timeout reroute (cap on rerouted
+# attempts), by ActionPreflight (budget-derived max acceptable timeout), and
+# by CognitionBrain.plan() (cap on code-execution plans).
+# ---------------------------------------------------------------------------
+
+_BUDGET_MIN_REMAINING_FLOOR = 0.25
+
+
+def _budget_metric(task_budget: Mapping[str, Any] | object | None, name: str) -> float | None:
+    """Read one non-negative numeric budget metric (None when absent/unusable)."""
+    if task_budget is None:
+        return None
+    try:
+        value = task_budget.get(name) if isinstance(task_budget, Mapping) else getattr(task_budget, name, None)
+    except Exception:
+        return None
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _budget_allowed(task_budget: Mapping[str, Any] | object | None) -> bool | None:
+    """Read the budget's ``allowed`` flag (None when absent/unusable)."""
+    if task_budget is None:
+        return None
+    try:
+        value = task_budget.get("allowed") if isinstance(task_budget, Mapping) else getattr(task_budget, "allowed", None)
+    except Exception:
+        return None
+    return value if isinstance(value, bool) else None
+
+
+def derive_code_execution_timeout(
+    task_budget: Mapping[str, Any] | object | None,
+    *,
+    base_timeout_seconds: int = 600,
+    min_timeout_seconds: int = 120,
+    max_timeout_seconds: int = 600,
+) -> int:
+    """Derive a bounded code-execution timeout from the task's remaining budget.
+
+    The tightest available remaining ratio over the daily task/token budget
+    pairs (``tasks_used_today``/``tasks_limit_per_day``,
+    ``tokens_used_today``/``tokens_limit_per_day``) scales the base timeout
+    linearly between a ``_BUDGET_MIN_REMAINING_FLOOR`` floor and full:
+    ``timeout = base * (floor + (1 - floor) * remaining)``. A budget flagged
+    ``allowed=False`` fails closed to ``min_timeout_seconds``; no usable budget
+    metrics degrade gracefully to the clamped base timeout. Result is clamped
+    to ``[min_timeout_seconds, max_timeout_seconds]``. Never raises.
+    """
+    lo = max(1, int(min_timeout_seconds))
+    hi = max(lo, int(max_timeout_seconds))
+    base = max(lo, min(hi, int(base_timeout_seconds)))
+    if task_budget is None:
+        return base
+    if _budget_allowed(task_budget) is False:
+        return lo
+    ratios: list[float] = []
+    for used_key, limit_key in (
+        ("tasks_used_today", "tasks_limit_per_day"),
+        ("tokens_used_today", "tokens_limit_per_day"),
+    ):
+        used = _budget_metric(task_budget, used_key)
+        limit = _budget_metric(task_budget, limit_key)
+        if used is None or limit is None or limit <= 0:
+            continue
+        ratios.append(max(0.0, min(1.0, 1.0 - used / limit)))
+    if not ratios:
+        return base
+    remaining = min(ratios)
+    derived = base * (_BUDGET_MIN_REMAINING_FLOOR + (1.0 - _BUDGET_MIN_REMAINING_FLOOR) * remaining)
+    return max(lo, min(hi, int(round(derived))))
+
+
+def _apply_budget_cap(value: int, budget_timeout: int, cfg: TimeoutRerouteConfig) -> int:
+    """Cap one reroute timeout by the budget-derived timeout (no-op without a budget)."""
+    if budget_timeout <= 0:
+        return int(value)
+    return max(int(cfg.min_timeout_seconds), min(int(value), int(budget_timeout)))
 
 
 def _split_text_units(text: str) -> list[str]:
@@ -377,6 +469,7 @@ def compute_timeout_reroute(
     plan: Mapping[str, Any] | None = None,
     config: TimeoutRerouteConfig | None = None,
     prior_reroutes: int = 0,
+    task_budget: Mapping[str, Any] | object | None = None,
 ) -> TimeoutRerouteDecision:
     """Deterministically decide how to reroute one timed-out code-execution attempt.
 
@@ -389,6 +482,11 @@ def compute_timeout_reroute(
     reason_code ``TIMEOUT_REROUTE_RETRY_EXHAUSTED`` (finite cap, explicit — never
     silent, never unbounded). Never raises; disabled or non-applicable inputs
     yield ``mode="none"``.
+
+    ``task_budget`` (optional read-only budget snapshot — e.g. a governance
+    ``BudgetStatus`` or its dict dump) derives the bounded code-execution
+    timeout that caps every rerouted attempt (telemetry:
+    ``budget_timeout_seconds``).
     """
     cfg = config or _timeout_reroute_config
     execution = dict(execution or {})
@@ -422,6 +520,16 @@ def compute_timeout_reroute(
     )
     base.prior_reroutes = max(0, int(prior_reroutes))
     base.reroute_cap = max(1, int(cfg.max_reroutes))
+    budget_timeout = 0
+    if task_budget is not None:
+        budget_timeout = derive_code_execution_timeout(
+            task_budget,
+            base_timeout_seconds=timeout_seconds or cfg.max_timeout_seconds,
+            min_timeout_seconds=cfg.min_timeout_seconds,
+            max_timeout_seconds=cfg.max_timeout_seconds,
+        )
+        base.budget_timeout_seconds = budget_timeout
+
     if not timed_out:
         return base.model_copy(update={"reason_code": TIMEOUT_NO_REROUTE, "notes": ["execution did not time out; nothing to reroute"]})
     if not is_code_exec:
@@ -470,8 +578,12 @@ def compute_timeout_reroute(
             new_execution_mode="brain_research",
             new_assigned_agent="brain_research",
             new_permission_level="L0",
-            new_timeout_seconds=_clamp_reroute_timeout(
-                min(timeout_seconds or cfg.research_timeout_seconds, cfg.research_timeout_seconds), cfg
+            new_timeout_seconds=_apply_budget_cap(
+                _clamp_reroute_timeout(
+                    min(timeout_seconds or cfg.research_timeout_seconds, cfg.research_timeout_seconds), cfg
+                ),
+                budget_timeout,
+                cfg,
             ),
             notes=[
                 f"research phrasing detected (hints={research_score}) with no code-write intent; "
@@ -493,6 +605,7 @@ def compute_timeout_reroute(
         )
         if timeout_seconds > 0 and sub_timeout >= timeout_seconds:
             sub_timeout = max(int(cfg.min_timeout_seconds), timeout_seconds // 2)
+        sub_timeout = _apply_budget_cap(sub_timeout, budget_timeout, cfg)
         title_base = goal_title or "split task"
         tasks = [
             TimeoutSplitTask(
@@ -527,6 +640,7 @@ def compute_timeout_reroute(
     new_timeout = _clamp_reroute_timeout((timeout_seconds or cfg.max_timeout_seconds) * cfg.degraded_timeout_ratio, cfg)
     if timeout_seconds > 0 and new_timeout >= timeout_seconds:
         new_timeout = max(int(cfg.min_timeout_seconds), timeout_seconds - 60)
+    new_timeout = _apply_budget_cap(new_timeout, budget_timeout, cfg)
     return base.model_copy(
         update={
             "reroute": True,
@@ -565,9 +679,16 @@ class TimeoutRerouter:
         execution: Mapping[str, Any] | None,
         plan: Mapping[str, Any] | None = None,
         key: str | None = None,
+        task_budget: Mapping[str, Any] | object | None = None,
     ) -> TimeoutRerouteDecision:
         prior = self._reroute_counts.get(key, 0) if key else 0
-        decision = compute_timeout_reroute(execution, plan=plan, config=self.config, prior_reroutes=prior)
+        decision = compute_timeout_reroute(
+            execution,
+            plan=plan,
+            config=self.config,
+            prior_reroutes=prior,
+            task_budget=task_budget,
+        )
         if key and decision.reroute:
             self._reroute_counts[key] = prior + 1
         return decision

@@ -33,6 +33,7 @@ from app.cognition.interfaces import (
     OutputGuardReport,
 )
 from app.core.enums import PermissionLevel
+from app.drives.arbitration import derive_code_execution_timeout
 from app.governance.interfaces import BudgetStatus, PolicyVerdict
 from app.orchestration.orchestrator import compute_plan_hash
 from app.perception.interfaces import utcnow
@@ -283,10 +284,22 @@ class ActionPreflight:
                 code = "CONCURRENCY_LIMIT" if "concurrent" in (budget.reason or "").lower() else "BUDGET_EXCEEDED"
                 reason_codes.append(code)
                 notes.append(f"Budget/concurrency rejected: {budget.reason}")
-            if plan_obj.timeout_seconds > self.max_task_timeout_seconds and verdict is None:
+            effective_max_timeout = self.max_task_timeout_seconds
+            if budget.allowed:
+                # Budget-derived code-execution timeout: as the daily task/token budget
+                # drains, the maximum acceptable plan timeout shrinks toward a minimum
+                # window (fail-closed: too-long tasks are rejected, not shrunk, here).
+                effective_max_timeout = derive_code_execution_timeout(
+                    budget,
+                    base_timeout_seconds=self.max_task_timeout_seconds,
+                    min_timeout_seconds=30,
+                    max_timeout_seconds=self.max_task_timeout_seconds,
+                )
+            if plan_obj.timeout_seconds > effective_max_timeout and verdict is None:
                 reason_codes.append("TIMEOUT_EXCEEDS_BUDGET")
                 notes.append(
-                    f"Requested timeout {plan_obj.timeout_seconds}s exceeds max {self.max_task_timeout_seconds}s"
+                    f"Requested timeout {plan_obj.timeout_seconds}s exceeds budget-derived max "
+                    f"{effective_max_timeout}s (hard limit {self.max_task_timeout_seconds}s)"
                 )
 
         # 7. Governance Policy alignment (preflight NEVER weakens governance)
