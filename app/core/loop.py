@@ -31,6 +31,7 @@ from typing import Any, Sequence
 from app.agents.registry import AgentRegistry
 from app.cognition.brain import CognitionBrain
 from app.cognition.gateway import LLMGateway, LLMGatewayInterface
+from app.cognition.llm_adapter import BrainTimeoutError
 from app.cognition.goal_dedup import (
     GoalDedupEngine,
     compute_cooldown_until,
@@ -64,6 +65,7 @@ from app.core.enums import (
     TaskStatus,
 )
 from app.core.lifecycle import LifecycleManager
+from app.drives.arbitration import CODE_EXECUTION_MODES, compute_timeout_reroute
 from app.drives.engine import DriveEngine
 from app.drives.interfaces import DriveContext, DriveDecision, DriveState, KnowledgeGap, clamp01
 from app.governance.interfaces import GovernanceInterface
@@ -1585,6 +1587,9 @@ class AutonomousLoop:
                 )
                 return await self.repo.get_cycle(cycle_id) or {"cycle_id": str(cycle_id), "outcome": outcome}
 
+            # ── 11b. EXECUTOR TIMEOUT -> SCHEDULING-LAYER REROUTE DECISION (V5.5.2) ──
+            await self._log_timeout_reroute_decision(cycle_id, task_state, plan)
+
             # ── 12. OUTCOME EVALUATION + POST-PERCEPTION RE-EVALUATION ──────
             # Unified TaskFinalizer.finalize_execution() (V2.0 P1-2: single completion path)
             await self.repo.update_cycle(cycle_id, phase="OUTCOME_EVALUATION")
@@ -1870,7 +1875,10 @@ class AutonomousLoop:
                 await self._record_llm_usage("generate_goal", gp.usage, cycle_id)
                 return gp
             except BrainError as exc:
-                logger.warning("cycle.goal_gen_failed", error=str(exc))
+                if isinstance(exc, BrainTimeoutError):
+                    logger.warning("cycle.goal_gen_timeout", error=str(exc))
+                else:
+                    logger.warning("cycle.goal_gen_failed", error=str(exc))
 
         # Deterministic survival fallback when LLM is down in emergency mode
         if cog_ctx.decision.selected_drive == DriveType.SURVIVAL.value:
@@ -1900,7 +1908,10 @@ class AutonomousLoop:
                 await self._record_llm_usage("plan", ap.usage, cycle_id)
                 return ap
             except BrainError as exc:
-                logger.warning("cycle.plan_failed", error=str(exc))
+                if isinstance(exc, BrainTimeoutError):
+                    logger.warning("cycle.plan_timeout", error=str(exc))
+                else:
+                    logger.warning("cycle.plan_failed", error=str(exc))
 
         if cog_ctx.decision.selected_drive == DriveType.SURVIVAL.value and cog_ctx.goal:
             return ActionPlan(
@@ -1918,6 +1929,74 @@ class AutonomousLoop:
                 rationale="Deterministic emergency fallback plan",
             )
         return ActionPlan(should_execute=False, rationale="LLM unavailable for planning")
+
+    async def _log_timeout_reroute_decision(
+        self,
+        cycle_id: uuid.UUID,
+        task_state: dict[str, Any],
+        plan: ActionPlan | None,
+    ) -> None:
+        """Scheduling-layer executor-timeout reroute decision (V5.5.2).
+
+        When a code-execution attempt terminates on timeout, compute the deterministic bounded
+        reroute decision (lighter brain_research L0 path / smaller split subtasks / degraded
+        retry with a reduced timeout) and persist it as a decision-log entry so the next cycle's
+        planner and the meta-reflection critic can see the reroute. Advisory for this cycle: the
+        orchestrator's own bounded retry (<=2 attempts with backoff) stays authoritative. Never
+        raises (fault-isolated, like the rest of the scheduling layer).
+        """
+        try:
+            if plan is None:
+                return
+            if str(plan.execution_mode or "").lower() not in CODE_EXECUTION_MODES:
+                return
+            task_status = str(task_state.get("status") or "").upper()
+            outcome = task_state.get("outcome") or {}
+            exec_status = str(outcome.get("status") or "").upper()
+            try:
+                timeout_s = float(outcome.get("timeout_seconds") or plan.timeout_seconds or 0)
+            except (TypeError, ValueError):
+                timeout_s = float(plan.timeout_seconds or 0)
+            try:
+                elapsed_s = float(outcome.get("elapsed_seconds") or 0)
+            except (TypeError, ValueError):
+                elapsed_s = 0.0
+            is_timeout = task_status == "TIMEOUT" or exec_status == "TIMEOUT" or (timeout_s > 0 and elapsed_s >= timeout_s)
+            if not is_timeout:
+                return
+            decision = compute_timeout_reroute(
+                {
+                    "status": "TIMEOUT" if (task_status == "TIMEOUT" or exec_status == "TIMEOUT") else (exec_status or "FAILED"),
+                    "agent_id": outcome.get("agent_id") or plan.assigned_agent,
+                    "timeout_seconds": int(timeout_s or plan.timeout_seconds),
+                    "elapsed_seconds": int(elapsed_s or timeout_s or plan.timeout_seconds),
+                },
+                plan.model_dump(mode="json"),
+            )
+            await self.repo.log_decision(
+                decision_type="timeout_reroute",
+                selected=decision.new_execution_mode if decision.reroute else "none",
+                alternatives=[],
+                reason=(
+                    f"Executor timeout; bounded reroute mode={decision.mode} ({decision.reason_code}); "
+                    "orchestrator bounded retry (<=2 attempts + backoff) remains authoritative"
+                ),
+                payload={
+                    "mode": decision.mode,
+                    "reason_code": decision.reason_code,
+                    "reroute": decision.reroute,
+                    "new_execution_mode": decision.new_execution_mode,
+                    "new_assigned_agent": decision.new_assigned_agent,
+                    "new_permission_level": decision.new_permission_level,
+                    "new_timeout_seconds": decision.new_timeout_seconds,
+                    "split_count": len(decision.split_tasks),
+                    "split_objectives": [t.objective for t in decision.split_tasks],
+                    "notes": decision.notes,
+                },
+                cycle_id=cycle_id,
+            )
+        except Exception as exc:
+            logger.warning("cycle.timeout_reroute_decision_failed", error=str(exc))
 
     async def _try_skill_first_execution(
         self,

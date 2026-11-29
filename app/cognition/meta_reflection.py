@@ -20,7 +20,7 @@ from typing import Any
 from sqlalchemy import desc, select
 
 from app.cognition.gateway import LLMGateway, LLMGatewayInterface
-from app.cognition.interfaces import BrainInterface, MetaReflectionContext, MetaReflectionOutput
+from app.cognition.interfaces import BrainError, BrainInterface, MetaReflectionContext, MetaReflectionOutput
 from app.drives.interfaces import clamp01
 from app.observability.logging import get_logger
 from app.observability.topic_diversity import TopicDiversityAnalyzer
@@ -699,11 +699,23 @@ class MetaReflectionManager:
         if attribution_impact is not None:
             ctx = ctx.model_copy(update={"previous_reflection_impact": attribution_impact})
 
-        if isinstance(self.llm_gateway, LLMGateway):
-            with self.llm_gateway.scope(cycle_id=cycle_id, purpose="meta_reflection"):
-                output: MetaReflectionOutput = await self.brain.reflect_on_system(ctx)
-        else:
-            output = await self.brain.reflect_on_system(ctx)
+        try:
+            if isinstance(self.llm_gateway, LLMGateway):
+                with self.llm_gateway.scope(cycle_id=cycle_id, purpose="meta_reflection"):
+                    output: MetaReflectionOutput = await self.brain.reflect_on_system(ctx)
+            else:
+                output = await self.brain.reflect_on_system(ctx)
+        except BrainError as exc:
+            # Bounded degradation (V5.5.2): a generation timeout / schema failure here must
+            # never hard-fail the cycle; skip the optional L1/L2 outlets for this window and
+            # report a degraded outcome instead.
+            logger.warning("meta_reflection.degraded", error=str(exc)[:300])
+            return {
+                "triggered": True,
+                "degraded": True,
+                "reason": f"meta-reflection LLM call failed (bounded degradation, not hard-failing): {str(exc)[:200]}",
+                "metrics": metrics,
+            }
 
         # Outlet 1: L1 Playbook hot-evolution revision (safety-scanned & SHA-256 protected)
         playbook_outcome: dict[str, Any] = {"saved": False, "skipped_reason": "none"}

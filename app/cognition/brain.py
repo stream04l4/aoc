@@ -7,6 +7,7 @@ permissions, governance configs, or external agent runners.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from app.cognition.context_compactor import (
@@ -52,7 +53,7 @@ from app.cognition.interfaces import (
     repair_research_markdown,
     shorten_research_for_output,
 )
-from app.cognition.llm_adapter import OpenAICompatibleLLMAdapter
+from app.cognition.llm_adapter import BrainTimeoutError, OpenAICompatibleLLMAdapter
 from app.cognition.preflight import (
     conservative_action_plan,
     conservative_goal_proposal,
@@ -60,6 +61,7 @@ from app.cognition.preflight import (
     protect_goal_output,
     protect_plan_output,
 )
+from app.core.enums import PermissionLevel
 from app.drives.interfaces import DriveState
 from app.perception.interfaces import Observation
 from app.perception.world.security import wrap_untrusted_world_event
@@ -127,6 +129,60 @@ _DEGRADED_RESEARCH_RULE = (
 )
 
 
+_DEGRADED_TIMEOUT_RULE = (
+    "\n\n[TIMEOUT RECOVERY MODE - BOUNDED RETRY] The previous response timed out. "
+    "Respond with an EVEN MORE COMPACT JSON object ONLY: keep every text field <= 24 characters, "
+    "omit all optional fields, no markdown fences, no prose, total output <= 250 characters."
+)
+
+_TIMEOUT_REASON_CODE = "LLM_TIMEOUT_DEGRADED"
+_TIMEOUT_BACKOFF_BASE_SECONDS = 0.25
+_TIMEOUT_BACKOFF_MAX_SECONDS = 1.0
+
+
+async def _timeout_backoff_sleep(retry_index: int) -> None:
+    """Bounded exponential backoff before a timeout-recovery retry (kept small for testability)."""
+    delay = min(_TIMEOUT_BACKOFF_MAX_SECONDS, _TIMEOUT_BACKOFF_BASE_SECONDS * (2 ** max(0, int(retry_index))))
+    if delay > 0:
+        await asyncio.sleep(delay)
+
+
+def _timeout_degraded_goal_proposal(drive_type: str, report: OutputGuardReport) -> GoalProposal:
+    """Minimal legal no-op goal after the bounded timeout retry budget is exhausted.
+
+    Never raises: degrades to ``should_act=False`` with an explicit reason instead of
+    hard-failing the cycle (V5.5.2 bounded generation-timeout degradation).
+    """
+    report.verdict = _TIMEOUT_REASON_CODE
+    return GoalProposal(
+        should_act=False,
+        title="（降级）本轮跳过：LLM 生成超时",
+        description="LLM 目标生成在有限次退避重试后仍超时；本轮不采取新行动，等待下一周期重试。",
+        drive_type=str(drive_type or "").strip() or "curiosity",
+        success_criteria=["本轮无外部动作（超时降级保护）"],
+        expected_outcome={"bounded": True, "read_only": True, "guard_fallback": True, "degrade_reason": _TIMEOUT_REASON_CODE},
+        rationale=f"goal-generation degraded after bounded timeout retries ({_TIMEOUT_REASON_CODE})",
+        output_guard=_TIMEOUT_REASON_CODE,
+    )
+
+
+def _timeout_degraded_action_plan(goal_title: str, report: OutputGuardReport) -> ActionPlan:
+    """Minimal legal no-op plan after the bounded timeout retry budget is exhausted (never raises)."""
+    report.verdict = _TIMEOUT_REASON_CODE
+    return ActionPlan(
+        should_execute=False,
+        goal_title=str(goal_title or "").strip()[:64] or "（降级）计划生成超时",
+        objective="本轮不执行：LLM 计划在有限次退避重试后仍超时（降级保护，非硬失败）。",
+        execution_mode="brain_research",
+        assigned_agent="brain_research",
+        timeout_seconds=120,
+        permission_level=PermissionLevel.L0.value,
+        success_criteria=["本轮无外部执行（超时降级保护）"],
+        rationale=f"plan-generation degraded after bounded timeout retries ({_TIMEOUT_REASON_CODE})",
+        output_guard=_TIMEOUT_REASON_CODE,
+    )
+
+
 class CognitionBrain(BrainInterface):
     def __init__(
         self,
@@ -186,40 +242,61 @@ class CognitionBrain(BrainInterface):
         user_payload: dict[str, Any],
         schema_cls: type,
         report: OutputGuardReport,
-    ) -> Any | None:
-        """Structured LLM call with a bounded degraded retry for empty/truncated content.
+    ) -> tuple[Any | None, bool]:
+        """Structured LLM call with a bounded repair budget for empty/truncated/timeout output.
 
-        Returns the validated model, or ``None`` when the initial call AND every bounded
-        degraded retry failed with BrainSchemaError. Each degraded retry re-requests the
-        same operation with a compact-output instruction and increments ``report.retry_count``
-        and ``report.degraded_retry_count``. The retry budget is
-        ``GoalPlanOutputGuardConfig.max_degraded_retries`` (default 1, hard-capped at 2).
-        The original retry behavior (gateway-internal schema retries, error propagation
-        when the guard switch is disabled) is untouched.
+        Returns ``(model_or_None, exhausted_on_timeout)``. On empty/truncated content
+        (BrainSchemaError) each bounded retry re-requests the operation with a compact-output
+        instruction; on a request timeout (BrainTimeoutError) each bounded retry first sleeps a
+        capped exponential backoff and re-requests an even more compact response (lighter/faster
+        path). The total repair budget is ``GoalPlanOutputGuardConfig.max_degraded_retries``
+        (default 1, hard-capped at 2) — at most 2 repair prompts, after which callers must
+        degrade to a minimal legal fallback instead of hard-failing. ``report.retry_count`` and
+        ``report.degraded_retry_count`` track the extra LLM calls; the original retry behavior
+        (gateway-internal schema retries, error propagation when the guard switch is disabled)
+        is untouched.
         """
         try:
-            return await self._gateway.complete_structured(
-                operation=operation,
-                system_prompt=system_prompt,
-                user_payload=user_payload,
-                schema_cls=schema_cls,
-            )
-        except BrainSchemaError:
-            pass
-        max_degraded = max(0, min(2, int(get_goal_plan_guard_config().max_degraded_retries)))
-        for _ in range(max_degraded):
-            report.retry_count += 1
-            report.degraded_retry_count += 1
-            try:
-                return await self._gateway.complete_structured(
+            return (
+                await self._gateway.complete_structured(
                     operation=operation,
-                    system_prompt=system_prompt + _DEGRADED_OUTPUT_RULE,
+                    system_prompt=system_prompt,
                     user_payload=user_payload,
                     schema_cls=schema_cls,
+                ),
+                False,
+            )
+        except BrainTimeoutError:
+            report.repair_count += 1  # bounded timeout-repair event (OutputGuardReport has no note list)
+            last_was_timeout = True
+        except BrainSchemaError:
+            last_was_timeout = False
+
+        max_degraded = max(0, min(2, int(get_goal_plan_guard_config().max_degraded_retries)))
+        for retry_index in range(max_degraded):
+            report.retry_count += 1
+            report.degraded_retry_count += 1
+            repair_rule = _DEGRADED_TIMEOUT_RULE if last_was_timeout else _DEGRADED_OUTPUT_RULE
+            if last_was_timeout:
+                await _timeout_backoff_sleep(retry_index)
+            try:
+                return (
+                    await self._gateway.complete_structured(
+                        operation=operation,
+                        system_prompt=system_prompt + repair_rule,
+                        user_payload=user_payload,
+                        schema_cls=schema_cls,
+                    ),
+                    False,
                 )
-            except BrainSchemaError:
+            except BrainTimeoutError:
+                report.repair_count += 1  # bounded timeout-repair event (backoff applied)
+                last_was_timeout = True
                 continue
-        return None
+            except BrainSchemaError:
+                last_was_timeout = False
+                continue
+        return None, last_was_timeout
 
     async def assess(
         self,
@@ -383,7 +460,7 @@ class CognitionBrain(BrainInterface):
                 payload["pending_self_edits"] = context.pending_self_edits[:3]
         if self.output_guard_enabled:
             report = OutputGuardReport()
-            candidate = await self._complete_with_degraded_retry(
+            candidate, exhausted_on_timeout = await self._complete_with_degraded_retry(
                 operation="generate_goal",
                 system_prompt=system_prompt,
                 user_payload=payload,
@@ -391,11 +468,17 @@ class CognitionBrain(BrainInterface):
                 report=report,
             )
             if candidate is None:
-                proposal = conservative_goal_proposal(
-                    drive_type=str(context.decision.selected_drive or ""),
-                    reason_code="LLM_SCHEMA_RETRY_EXHAUSTED",
-                )
-                report.verdict = proposal.output_guard
+                if exhausted_on_timeout:
+                    proposal = _timeout_degraded_goal_proposal(
+                        drive_type=str(context.decision.selected_drive or ""),
+                        report=report,
+                    )
+                else:
+                    proposal = conservative_goal_proposal(
+                        drive_type=str(context.decision.selected_drive or ""),
+                        reason_code="LLM_SCHEMA_RETRY_EXHAUSTED",
+                    )
+                    report.verdict = proposal.output_guard
             else:
                 proposal = protect_goal_output(
                     candidate,
@@ -552,7 +635,7 @@ class CognitionBrain(BrainInterface):
         goal_title = str(context.goal.title or "") if context.goal else ""
         if self.output_guard_enabled:
             report = OutputGuardReport()
-            candidate = await self._complete_with_degraded_retry(
+            candidate, exhausted_on_timeout = await self._complete_with_degraded_retry(
                 operation="plan",
                 system_prompt=system_prompt,
                 user_payload=payload,
@@ -560,11 +643,14 @@ class CognitionBrain(BrainInterface):
                 report=report,
             )
             if candidate is None:
-                plan_obj = conservative_action_plan(
-                    goal_title=goal_title,
-                    reason_code="LLM_SCHEMA_RETRY_EXHAUSTED",
-                )
-                report.verdict = plan_obj.output_guard
+                if exhausted_on_timeout:
+                    plan_obj = _timeout_degraded_action_plan(goal_title=goal_title, report=report)
+                else:
+                    plan_obj = conservative_action_plan(
+                        goal_title=goal_title,
+                        reason_code="LLM_SCHEMA_RETRY_EXHAUSTED",
+                    )
+                    report.verdict = plan_obj.output_guard
             else:
                 plan_obj = protect_plan_output(candidate, goal_title=goal_title, report=report)
             return plan_obj.model_copy(update={"output_guard_report": report})
@@ -882,6 +968,7 @@ class CognitionBrain(BrainInterface):
         cfg = get_research_guard_config()
         report = ResearchSynthesisReport()
         candidate: BrainResearchOutput | None = None
+        last_was_timeout = False
         try:
             candidate = await self._gateway.complete_structured(
                 operation="brain_research",
@@ -889,15 +976,22 @@ class CognitionBrain(BrainInterface):
                 user_payload=payload,
                 schema_cls=BrainResearchOutput,
             )
+        except BrainTimeoutError:
+            report.repair_notes.append("research synthesis timed out before repair")
+            last_was_timeout = True
         except BrainSchemaError:
             candidate = None
 
-        # Bounded degraded retry for empty / schema-invalid / incomplete content
+        # Bounded degraded retry for empty / schema-invalid / incomplete / timed-out content
         attempts_left = max(0, min(2, int(cfg.max_degraded_retries)))
         while self._research_output_incomplete(candidate, cfg) and attempts_left > 0:
             attempts_left -= 1
             report.degraded_retry_count += 1
-            report.repair_notes.append("degraded compact-output retry for empty/incomplete synthesis")
+            if last_was_timeout:
+                report.repair_notes.append("degraded compact-output retry for research timeout (bounded backoff)")
+                await _timeout_backoff_sleep(report.degraded_retry_count - 1)
+            else:
+                report.repair_notes.append("degraded compact-output retry for empty/incomplete synthesis")
             try:
                 retried = await self._gateway.complete_structured(
                     operation="brain_research",
@@ -905,10 +999,18 @@ class CognitionBrain(BrainInterface):
                     user_payload=payload,
                     schema_cls=BrainResearchOutput,
                 )
+            except BrainTimeoutError:
+                retried = None
+                last_was_timeout = True
+                report.repair_notes.append("degraded research retry timed out (bounded backoff before next attempt)")
+                continue
             except BrainSchemaError:
                 retried = None
+                last_was_timeout = False
+                continue
             if retried is not None:
                 candidate = retried
+                last_was_timeout = False
 
         # Incomplete-output degradation: deterministic bounded memo, never raises
         if self._research_output_incomplete(candidate, cfg):

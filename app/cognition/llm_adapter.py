@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -71,6 +72,33 @@ def classify_schema_retry_error(exc: Exception, raw_content: str | None) -> str:
     if isinstance(exc, json.JSONDecodeError) or "unterminated string" in msg or "eof" in msg:
         return "unterminated_json"
     return "validation_error"
+
+
+class BrainTimeoutError(BrainError):
+    """LLM request timed out before a response completed (V5.5.2).
+
+    Distinct from generic BrainError so the generation layer can apply a bounded
+    backoff retry / lighter compact-output reroute instead of hard-failing.
+    """
+
+
+_TIMEOUT_EXC_TYPES: tuple[type[BaseException], ...] = (
+    httpx.TimeoutException,
+    asyncio.TimeoutError,
+    TimeoutError,
+)
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """True when the exception (or its cause chain) is an LLM HTTP/read timeout."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, _TIMEOUT_EXC_TYPES):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 class OpenAICompatibleLLMAdapter:
@@ -230,6 +258,8 @@ class OpenAICompatibleLLMAdapter:
             body = resp.json()
         except Exception as exc:
             LLM_CALLS.labels(operation=operation, result="http_error").inc()
+            if _is_timeout_error(exc):
+                raise BrainTimeoutError(f"LLM request timed out for '{operation}': {exc}") from exc
             raise BrainError(f"LLM HTTP request failed for '{operation}': {exc}") from exc
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)

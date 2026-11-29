@@ -25,7 +25,7 @@ import httpx
 from pydantic import BaseModel
 
 from app.cognition.interfaces import BrainError, LLMUsage
-from app.cognition.llm_adapter import OpenAICompatibleLLMAdapter
+from app.cognition.llm_adapter import BrainTimeoutError, OpenAICompatibleLLMAdapter
 from app.core.config import BudgetSettings, LLMSettings
 from app.observability.logging import get_logger
 from app.perception.interfaces import utcnow
@@ -118,6 +118,7 @@ class LLMGateway(LLMGatewayInterface):
 
         # Circuit breaker state
         self._consecutive_http_failures: int = 0
+        self._http_timeout_count: int = 0
         self._circuit_open_until: float = 0.0
 
     @contextmanager
@@ -323,6 +324,14 @@ class LLMGateway(LLMGatewayInterface):
                 return content, usage
             except Exception as exc:
                 err_msg = str(exc)
+                if isinstance(exc, BrainTimeoutError):
+                    self._http_timeout_count += 1
+                    logger.warning(
+                        "llm_gateway.timeout",
+                        operation=operation,
+                        attempt=attempt,
+                        error=err_msg[:200],
+                    )
                 async with self._state_lock:
                     self._consecutive_http_failures += 1
                     threshold = max(1, int(self.budget.circuit_breaker_threshold))
@@ -413,6 +422,11 @@ class LLMGateway(LLMGatewayInterface):
                 cycle_id=cycle_id,
                 task_id=task_id,
             )
+
+    @property
+    def http_timeout_count(self) -> int:
+        """Total LLM request timeouts observed through this gateway (bounded telemetry)."""
+        return self._http_timeout_count
 
     async def health_check(self) -> dict[str, Any]:
         """Shared LLM endpoint probe respecting the gateway circuit breaker."""
