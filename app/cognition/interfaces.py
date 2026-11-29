@@ -435,6 +435,183 @@ class ResearchSynthesisContext(BaseModel):
     audience_note: str = ""
 
 
+# ---------------------------------------------------------------------------
+# V5.5.x: Bounded research-synthesis output guard (additive; reversible via
+# ResearchSynthesisGuardConfig.enabled=False or
+# CognitionBrain(..., research_guard_enabled=False)).
+#
+# Deterministic protection for CognitionBrain.synthesize_research() (zero LLM
+# calls in the guard itself):
+#   - short-format validation: synthesis_markdown / key_findings / human_brief
+#     are bounded to a soft preference limit and a hard safety limit
+#   - truncated output repair: over-limit text is cut at the last paragraph
+#     boundary and unterminated ``` code fences are closed (never invents text)
+#   - incomplete-output degradation: an empty / near-empty synthesis that
+#     survives a bounded degraded retry is replaced by a deterministic minimal
+#     memo so downstream consumers always get a bounded, well-formed object
+# ---------------------------------------------------------------------------
+
+RESEARCH_SYNTHESIS_MAX_CHARS = 6000
+RESEARCH_SYNTHESIS_SOFT_CHARS = 2400
+RESEARCH_FINDING_MAX_CHARS = 240
+RESEARCH_BRIEF_MAX_CHARS = 240
+RESEARCH_MIN_SYNTHESIS_CHARS = 80
+
+SYNTH_GUARD_OK = "OK"
+SYNTH_GUARD_DISABLED = "GUARD_DISABLED"
+SYNTH_GUARD_SHORTENED = "SHORTENED"
+SYNTH_GUARD_TRUNCATED = "TRUNCATED_REPAIRED"
+SYNTH_GUARD_DEGRADED = "DEGRADED"
+
+
+class ResearchSynthesisReport(BaseModel):
+    """Bounded-synthesis guard telemetry for one research-synthesis generation."""
+
+    verdict: str = ""
+    degraded_retry_count: int = 0
+    repair_notes: list[str] = Field(default_factory=list)
+
+
+class ResearchSynthesisGuardConfig(BaseModel):
+    """Tunable knobs for the brain-research bounded-output guard (enabled=False disables it)."""
+
+    enabled: bool = True
+    max_synthesis_chars: int = RESEARCH_SYNTHESIS_MAX_CHARS
+    soft_synthesis_chars: int = RESEARCH_SYNTHESIS_SOFT_CHARS
+    max_finding_chars: int = RESEARCH_FINDING_MAX_CHARS
+    max_brief_chars: int = RESEARCH_BRIEF_MAX_CHARS
+    min_synthesis_chars: int = RESEARCH_MIN_SYNTHESIS_CHARS
+    # bounded degraded (compact-prompt) retries for empty/incomplete content (0 disables)
+    max_degraded_retries: int = 1
+
+
+_research_guard_config = ResearchSynthesisGuardConfig()
+
+
+def get_research_guard_config() -> ResearchSynthesisGuardConfig:
+    return _research_guard_config
+
+
+def set_research_guard_config(config: ResearchSynthesisGuardConfig) -> None:
+    """Replace the process-level research-synthesis guard config (kernel switch / unit tests)."""
+    global _research_guard_config
+    _research_guard_config = config
+
+
+def reset_research_guard_config() -> None:
+    set_research_guard_config(ResearchSynthesisGuardConfig())
+
+
+def _cut_bounded_text(value: str, limit: int) -> str:
+    """Cut long text at the last paragraph / line boundary before ``limit`` (hard cut fallback)."""
+    if limit <= 0 or len(value) <= limit:
+        return value
+    cut = value[:limit]
+    boundary = cut.rfind("\n\n")
+    if boundary >= limit // 2:
+        cut = cut[:boundary]
+    else:
+        line_break = cut.rfind("\n")
+        if line_break >= limit // 2:
+            cut = cut[:line_break]
+    return cut.rstrip()
+
+
+def detect_research_truncation(text: str) -> bool:
+    """True when a markdown synthesis appears cut mid-stream (unbalanced ``` fences)."""
+    return (text or "").count("```") % 2 == 1
+
+
+def repair_research_markdown(text: str, limit: int) -> tuple[str, bool]:
+    """Deterministic, safe repair of truncated/over-limit synthesis markdown.
+
+    Cuts over-limit text at the last paragraph boundary (hard cut fallback) and
+    closes an unterminated ``` code fence. NEVER invents content.
+    Returns ``(repaired_text, changed)``.
+    """
+    value = str(text or "")
+    changed = False
+    if limit > 0 and len(value) > limit:
+        value = _cut_bounded_text(value, limit)
+        changed = True
+    if value.count("```") % 2 == 1:
+        value = value.rstrip() + "\n```"
+        changed = True
+    return value, changed
+
+
+def shorten_research_for_output(
+    out: BrainResearchOutput,
+    config: ResearchSynthesisGuardConfig | None = None,
+) -> tuple[BrainResearchOutput, bool]:
+    """Short-format validation: bound long synthesis text fields (soft preference / hard safety).
+
+    ``synthesis_markdown`` is cut to the soft limit (hard limit when already
+    over the hard cap); every ``key_finding`` and ``human_brief`` is cut to its
+    per-field limit. Returns ``(updated_model, changed)``.
+    """
+    cfg = config or _research_guard_config
+    updates: dict[str, Any] = {}
+    changed = False
+
+    synthesis = str(out.synthesis_markdown or "")
+    if len(synthesis) > cfg.soft_synthesis_chars:
+        limit = cfg.max_synthesis_chars if len(synthesis) > cfg.max_synthesis_chars else cfg.soft_synthesis_chars
+        updated = repair_research_markdown(synthesis, limit)[0]
+        if updated != synthesis:
+            updates["synthesis_markdown"] = updated
+            changed = True
+
+    findings = [str(f) for f in (out.key_findings or [])]
+    trimmed_findings = [_cut_bounded_text(f, cfg.max_finding_chars) for f in findings]
+    if trimmed_findings != findings:
+        updates["key_findings"] = trimmed_findings
+        changed = True
+
+    brief = out.human_brief
+    if brief is not None and len(str(brief)) > cfg.max_brief_chars:
+        updates["human_brief"] = _cut_bounded_text(str(brief), cfg.max_brief_chars)
+        changed = True
+
+    if not changed:
+        return out, False
+    return out.model_copy(update=updates), True
+
+
+def degraded_research_output(
+    goal_title: str,
+    *,
+    verdict: str = SYNTH_GUARD_DEGRADED,
+    usage: LLMUsage | None = None,
+    report: ResearchSynthesisReport | None = None,
+) -> BrainResearchOutput:
+    """Deterministic minimal memo used when synthesis is empty/truncated beyond repair.
+
+    Incomplete-output degradation: downstream consumers always receive a
+    bounded, well-formed BrainResearchOutput that explicitly declares itself a
+    guard fallback (never presents fabricated findings as facts).
+    """
+    title = str(goal_title or "").strip()[:120] or "研究综合"
+    note = f"综合输出保护回退（{verdict}）：研究综合结果为空或截断，降级重试后仍不完整。"
+    memo = (
+        f"# {title}\n\n## 状态\n\n研究综合生成失败（输出为空或截断），本条为内核生成的最小占位简报，"
+        "不代表任何事实性结论。\n\n## 建议\n\n- 拆分为更小的只读研究任务后重试\n- 保留失败记录用于后续元反思"
+    )
+    rep = report.model_copy(update={"verdict": verdict}) if report is not None else ResearchSynthesisReport(verdict=verdict)
+    return BrainResearchOutput(
+        key_findings=[note],
+        synthesis_markdown=memo,
+        open_questions=[f"{title}：原始研究问题仍需后续跟进"],
+        recommended_actions=["缩小研究范围后重试", "保留失败记录用于后续元反思"],
+        cited_sources=[],
+        confidence=0.1,
+        human_brief=f"关于「{title}」的研究综合没有生成出有效内容，已记录失败，建议拆小后重试。",
+        synthesis_guard=verdict,
+        synthesis_guard_report=rep,
+        usage=usage if usage is not None else LLMUsage(),
+    )
+
+
 class BrainResearchOutput(BaseModel):
     """Structured synthesis returned directly by CognitionBrain without dispatching Codex (V5.2 M1)."""
 
@@ -445,6 +622,10 @@ class BrainResearchOutput(BaseModel):
     cited_sources: list[str] = Field(default_factory=list)
     confidence: float = 0.7
     human_brief: str | None = None
+    # V5.5.x: bounded-synthesis guard verdict code (empty = unguarded path / passed as-is)
+    synthesis_guard: str = ""
+    # V5.5.x: bounded-synthesis guard telemetry (verdict / degraded_retry_count / repair_notes)
+    synthesis_guard_report: ResearchSynthesisReport = Field(default_factory=ResearchSynthesisReport)
     usage: LLMUsage = Field(default_factory=LLMUsage)
 
     @field_validator("confidence")

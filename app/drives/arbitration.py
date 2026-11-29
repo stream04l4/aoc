@@ -18,8 +18,12 @@ Plus:
 from __future__ import annotations
 
 import math
+import re
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
+
+from pydantic import BaseModel, Field
 
 from app.core.enums import NO_DRIVE, DriveType
 from app.drives.interfaces import DriveDecision, DriveState
@@ -227,3 +231,294 @@ class DriveArbitrator:
             timestamp=now,
             scores=scores,
         )
+
+
+# ---------------------------------------------------------------------------
+# Timeout reroute (additive, deterministic; zero LLM calls, zero network).
+#
+# Orchestration-layer protection: converts a long-running code-execution
+# TIMEOUT into a bounded reroute decision BEFORE any further external agent
+# dispatch (consulted by the orchestrator / kernel retry path):
+#   1. research       -> research-flavored phrasing with no code-write intent
+#                        is rerouted to brain-native research mode (L0, in-kernel)
+#   2. split          -> engineering tasks are split into smaller bounded
+#                        subtasks with reduced per-subtask timeouts
+#   3. degraded_retry -> anything else becomes one bounded degraded retry with
+#                        a reduced timeout and a minimal-scope expectation
+#
+# Reversible: TimeoutRerouteConfig(enabled=False) (or config.enabled=False at
+# the process level) restores the pre-reroute behavior (decision.mode == "none").
+# ---------------------------------------------------------------------------
+
+CODE_EXECUTION_MODES = frozenset({"codex", "self_edit", "skill_first"})
+_AGENT_MODE_FALLBACK = {"codex": "codex", "self_edit": "self_edit", "skill_runtime": "skill_first"}
+
+RESEARCH_HINTS: tuple[str, ...] = (
+    "research", "调研", "研究", "阅读", "read", "learn", "学习", "对比", "compare",
+    "综述", "synthesis", "survey", "analysis", "分析", "了解", "understand",
+    "investigate", "调查", "总结", "总结",
+)
+CODE_WRITE_HINTS: tuple[str, ...] = (
+    "implement", "实现", "refactor", "重构", "编写", "write", "fix", "修复",
+    "patch", "代码", "code", "skill.py", "test_", "函数", "function",
+    "部署", "deploy",
+)
+
+TIMEOUT_REROUTE_RESEARCH = "TIMEOUT_REROUTE_RESEARCH"
+TIMEOUT_REROUTE_SPLIT = "TIMEOUT_REROUTE_SPLIT"
+TIMEOUT_REROUTE_DEGRADED_RETRY = "TIMEOUT_REROUTE_DEGRADED_RETRY"
+TIMEOUT_NO_REROUTE = "TIMEOUT_NO_REROUTE"
+TIMEOUT_REROUTE_DISABLED = "TIMEOUT_REROUTE_DISABLED"
+
+REROUTE_MODE_NONE = "none"
+REROUTE_MODE_RESEARCH = "research"
+REROUTE_MODE_SPLIT = "split"
+REROUTE_MODE_DEGRADED_RETRY = "degraded_retry"
+
+
+class TimeoutRerouteConfig(BaseModel):
+    """Tunable knobs for the deterministic timeout reroute (enabled=False disables it)."""
+
+    enabled: bool = True
+    min_timeout_seconds: int = 120
+    max_timeout_seconds: int = 600
+    # brain_research reroutes run in-kernel with a short, bounded timeout
+    research_timeout_seconds: int = 300
+    # distinct research-hint hits required (and zero code-write hits) to prefer research reroute
+    research_hint_threshold: int = 1
+    split_max_parts: int = 3
+    split_timeout_ratio: float = Field(default=0.5, ge=0.25, le=0.9)
+    degraded_timeout_ratio: float = Field(default=0.75, ge=0.25, le=0.95)
+    # long-text split fallback threshold when no success_criteria/steps exist
+    split_min_text_chars: int = 160
+
+
+_timeout_reroute_config = TimeoutRerouteConfig()
+
+
+def get_timeout_reroute_config() -> TimeoutRerouteConfig:
+    return _timeout_reroute_config
+
+
+def set_timeout_reroute_config(config: TimeoutRerouteConfig) -> None:
+    """Replace the process-level timeout reroute config (kernel switch / unit tests)."""
+    global _timeout_reroute_config
+    _timeout_reroute_config = config
+
+
+def reset_timeout_reroute_config() -> None:
+    set_timeout_reroute_config(TimeoutRerouteConfig())
+
+
+class TimeoutSplitTask(BaseModel):
+    """One smaller bounded subtask produced by the timeout split reroute."""
+
+    title: str = ""
+    objective: str = ""
+    success_criteria: list[str] = Field(default_factory=list)
+    execution_mode: str = "codex"
+    assigned_agent: str = "codex"
+    permission_level: str = "L1"
+    timeout_seconds: int = 300
+    expected_output: str = "非空的部分成果输出（完成本分片即可）"
+
+
+class TimeoutRerouteDecision(BaseModel):
+    """Deterministic reroute decision for one timed-out code-execution attempt."""
+
+    reroute: bool = False
+    mode: str = REROUTE_MODE_NONE  # none | research | split | degraded_retry
+    reason_code: str = ""
+    research_hint_score: int = 0
+    code_write_score: int = 0
+    original_execution_mode: str = ""
+    original_assigned_agent: str = ""
+    original_timeout_seconds: int = 0
+    new_execution_mode: str = ""
+    new_assigned_agent: str = ""
+    new_permission_level: str = ""
+    new_timeout_seconds: int = 0
+    split_tasks: list[TimeoutSplitTask] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+def _clamp_reroute_timeout(value: float | int, cfg: TimeoutRerouteConfig) -> int:
+    return max(int(cfg.min_timeout_seconds), min(int(cfg.max_timeout_seconds), int(value)))
+
+
+def _split_text_units(text: str) -> list[str]:
+    parts = re.split(r"(?<=[。.;；!?！？])\s*|\n+", str(text or "").strip())
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _chunked(units: list[str], parts: int) -> list[list[str]]:
+    """Round-robin slice ``units`` into at most ``parts`` non-empty chunks."""
+    parts = max(1, min(parts, len(units)))
+    chunks: list[list[str]] = [[] for _ in range(parts)]
+    for idx, unit in enumerate(units):
+        chunks[idx % parts].append(unit)
+    return [chunk for chunk in chunks if chunk]
+
+
+def compute_timeout_reroute(
+    execution: Mapping[str, Any] | None,
+    plan: Mapping[str, Any] | None = None,
+    config: TimeoutRerouteConfig | None = None,
+) -> TimeoutRerouteDecision:
+    """Deterministically decide how to reroute one timed-out code-execution attempt.
+
+    ``execution`` is the finished-attempt row (status / timed_out / elapsed_seconds /
+    timeout_seconds / agent_id / error / optional objective). ``plan`` is the
+    originating ActionPlan row (execution_mode / assigned_agent / objective /
+    description / goal_title / success_criteria / steps / permission_level).
+    Never raises; disabled or non-applicable inputs yield ``mode="none"``.
+    """
+    cfg = config or _timeout_reroute_config
+    execution = dict(execution or {})
+    plan = dict(plan or {})
+
+    if not cfg.enabled:
+        return TimeoutRerouteDecision(reroute=False, reason_code=TIMEOUT_REROUTE_DISABLED, notes=["timeout reroute disabled by config"])
+
+    mode = str(execution.get("execution_mode") or plan.get("execution_mode") or "").strip().lower()
+    agent = str(
+        execution.get("agent_id") or execution.get("assigned_agent") or plan.get("assigned_agent") or ""
+    ).strip().lower()
+    if not mode and agent in _AGENT_MODE_FALLBACK:
+        mode = _AGENT_MODE_FALLBACK[agent]
+    is_code_exec = mode in CODE_EXECUTION_MODES or agent in {"codex", "self_edit", "skill_runtime"}
+
+    timeout_seconds = int(execution.get("timeout_seconds") or plan.get("timeout_seconds") or 0)
+    elapsed_seconds = float(execution.get("elapsed_seconds") or 0)
+    status = str(execution.get("status") or "").strip().upper()
+    error = str(execution.get("error") or "").lower()
+    timed_out = (
+        bool(execution.get("timed_out"))
+        or status == "TIMEOUT"
+        or "timed out" in error
+        or (timeout_seconds > 0 and elapsed_seconds >= timeout_seconds)
+    )
+    base = TimeoutRerouteDecision(
+        original_execution_mode=mode or "codex",
+        original_assigned_agent=agent,
+        original_timeout_seconds=timeout_seconds,
+    )
+    if not timed_out:
+        return base.model_copy(update={"reason_code": TIMEOUT_NO_REROUTE, "notes": ["execution did not time out; nothing to reroute"]})
+    if not is_code_exec:
+        return base.model_copy(
+            update={
+                "reason_code": TIMEOUT_NO_REROUTE,
+                "notes": [f"non code-execution mode '{mode or 'unknown'}'; research/skill modes are not rerouted again"],
+            }
+        )
+
+    goal_title = str(plan.get("goal_title") or execution.get("goal_title") or "").strip()
+    objective = str(plan.get("objective") or execution.get("objective") or "").strip()
+    description = str(plan.get("description") or "").strip()
+    text = " ".join(part for part in (goal_title, objective, description) if part)
+    lowered = text.lower()
+    research_score = sum(1 for hint in RESEARCH_HINTS if hint.lower() in lowered)
+    code_score = sum(1 for hint in CODE_WRITE_HINTS if hint.lower() in lowered)
+    base.research_hint_score = research_score
+    base.code_write_score = code_score
+
+    inherited_agent = agent or mode or "codex"
+    inherited_level = str(plan.get("permission_level") or "").upper() or "L1"
+
+    # 1. Research reroute: research-flavored with zero code-write intent
+    if research_score >= cfg.research_hint_threshold and code_score == 0:
+        return TimeoutRerouteDecision(
+            reroute=True,
+            mode=REROUTE_MODE_RESEARCH,
+            reason_code=TIMEOUT_REROUTE_RESEARCH,
+            research_hint_score=research_score,
+            code_write_score=code_score,
+            original_execution_mode=base.original_execution_mode,
+            original_assigned_agent=base.original_assigned_agent,
+            original_timeout_seconds=timeout_seconds,
+            new_execution_mode="brain_research",
+            new_assigned_agent="brain_research",
+            new_permission_level="L0",
+            new_timeout_seconds=_clamp_reroute_timeout(
+                min(timeout_seconds or cfg.research_timeout_seconds, cfg.research_timeout_seconds), cfg
+            ),
+            notes=[
+                f"research phrasing detected (hints={research_score}) with no code-write intent; "
+                "rerouted to in-kernel brain_research (L0) instead of re-dispatching the external agent"
+            ],
+        )
+
+    # 2. Split reroute: engineering task -> smaller bounded subtasks
+    criteria = [str(c).strip() for c in (plan.get("success_criteria") or []) if str(c).strip()]
+    steps = [str(s).strip() for s in (plan.get("steps") or plan.get("subtasks") or []) if str(s).strip()]
+    units = criteria or steps
+    if not units and len(objective or description) >= cfg.split_min_text_chars:
+        units = _split_text_units(objective or description)
+    if len(units) >= 2:
+        parts = min(cfg.split_max_parts, max(2, len(units)))
+        chunks = _chunked(units, parts)
+        sub_timeout = _clamp_reroute_timeout(
+            (timeout_seconds or cfg.max_timeout_seconds) * cfg.split_timeout_ratio, cfg
+        )
+        if timeout_seconds > 0 and sub_timeout >= timeout_seconds:
+            sub_timeout = max(int(cfg.min_timeout_seconds), timeout_seconds // 2)
+        title_base = goal_title or "split task"
+        tasks = [
+            TimeoutSplitTask(
+                title=f"{title_base} 分片 {i + 1}/{len(chunks)}",
+                objective="仅完成本分片（其余分片另行排队）：" + "；".join(chunk),
+                success_criteria=chunk,
+                execution_mode=base.original_execution_mode,
+                assigned_agent=inherited_agent,
+                permission_level=inherited_level,
+                timeout_seconds=sub_timeout,
+            )
+            for i, chunk in enumerate(chunks)
+        ]
+        return base.model_copy(
+            update={
+                "reroute": True,
+                "mode": REROUTE_MODE_SPLIT,
+                "reason_code": TIMEOUT_REROUTE_SPLIT,
+                "new_execution_mode": base.original_execution_mode,
+                "new_assigned_agent": inherited_agent,
+                "new_permission_level": inherited_level,
+                "new_timeout_seconds": sub_timeout,
+                "split_tasks": tasks,
+                "notes": [
+                    f"engineering task split into {len(tasks)} smaller subtasks "
+                    f"(subtask timeout {sub_timeout}s < original {timeout_seconds}s)"
+                ],
+            }
+        )
+
+    # 3. Degraded retry: bounded retry with reduced timeout + minimal scope
+    new_timeout = _clamp_reroute_timeout((timeout_seconds or cfg.max_timeout_seconds) * cfg.degraded_timeout_ratio, cfg)
+    if timeout_seconds > 0 and new_timeout >= timeout_seconds:
+        new_timeout = max(int(cfg.min_timeout_seconds), timeout_seconds - 60)
+    return base.model_copy(
+        update={
+            "reroute": True,
+            "mode": REROUTE_MODE_DEGRADED_RETRY,
+            "reason_code": TIMEOUT_REROUTE_DEGRADED_RETRY,
+            "new_execution_mode": base.original_execution_mode,
+            "new_assigned_agent": inherited_agent,
+            "new_permission_level": inherited_level,
+            "new_timeout_seconds": new_timeout,
+            "notes": [
+                f"bounded degraded retry: timeout reduced {timeout_seconds}s -> {new_timeout}s, "
+                "expect non-empty partial output; no further same-scope retries"
+            ],
+        }
+    )
+
+
+class TimeoutRerouter:
+    """Convenience wrapper so the orchestration layer can hold a configured rerouter instance."""
+
+    def __init__(self, config: TimeoutRerouteConfig | None = None) -> None:
+        self.config = config or get_timeout_reroute_config()
+
+    def decide(self, execution: Mapping[str, Any] | None, plan: Mapping[str, Any] | None = None) -> TimeoutRerouteDecision:
+        return compute_timeout_reroute(execution, plan=plan, config=self.config)

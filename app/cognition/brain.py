@@ -35,10 +35,22 @@ from app.cognition.interfaces import (
     OutputGuardReport,
     MetaReflectionOutput,
     ResearchSynthesisContext,
+    ResearchSynthesisReport,
     SelfEditReviewContext,
     SelfEditReviewDecision,
     SocialContext,
     SocialTurnDecision,
+)
+from app.cognition.interfaces import (
+    SYNTH_GUARD_DEGRADED,
+    SYNTH_GUARD_OK,
+    SYNTH_GUARD_SHORTENED,
+    SYNTH_GUARD_TRUNCATED,
+    ResearchSynthesisGuardConfig,
+    degraded_research_output,
+    get_research_guard_config,
+    repair_research_markdown,
+    shorten_research_for_output,
 )
 from app.cognition.llm_adapter import OpenAICompatibleLLMAdapter
 from app.cognition.preflight import (
@@ -107,12 +119,21 @@ _DEGRADED_OUTPUT_RULE = (
 )
 
 
+_DEGRADED_RESEARCH_RULE = (
+    "\n\n[DEGRADED OUTPUT MODE - BOUNDED RETRY] The previous research synthesis was empty or incomplete. "
+    "Respond with a MINIMAL compact research memo ONLY: 2-3 short key_findings (<= 80 chars each), "
+    "synthesis_markdown <= 600 characters with no code fences, exactly 1 open_question, "
+    "exactly 1 recommended_action, and a <= 60 character Simplified Chinese human_brief. No prose padding."
+)
+
+
 class CognitionBrain(BrainInterface):
     def __init__(
         self,
         gateway: LLMGatewayInterface | OpenAICompatibleLLMAdapter,
         *,
         output_guard_enabled: bool | None = None,
+        research_guard_enabled: bool | None = None,
     ) -> None:
         if isinstance(gateway, OpenAICompatibleLLMAdapter):
             self._gateway: LLMGatewayInterface = LLMGateway(
@@ -122,6 +143,7 @@ class CognitionBrain(BrainInterface):
         else:
             self._gateway = gateway
         self._output_guard_enabled_override: bool | None = output_guard_enabled
+        self._research_guard_enabled_override: bool | None = research_guard_enabled
 
     @property
     def output_guard_enabled(self) -> bool:
@@ -134,6 +156,27 @@ class CognitionBrain(BrainInterface):
         if self._output_guard_enabled_override is None:
             return get_goal_plan_guard_config().enabled
         return self._output_guard_enabled_override
+
+    @property
+    def research_guard_enabled(self) -> bool:
+        """V5.5.x: switchable bounded research-synthesis guard (safe ON by default).
+
+        None (default) follows the process-level ResearchSynthesisGuardConfig.enabled;
+        explicit False restores the original unguarded synthesize_research path;
+        explicit True forces the guarded path.
+        """
+        if self._research_guard_enabled_override is None:
+            return get_research_guard_config().enabled
+        return self._research_guard_enabled_override
+
+    @staticmethod
+    def _research_output_incomplete(out: BrainResearchOutput | None, cfg: ResearchSynthesisGuardConfig) -> bool:
+        """Incomplete = no usable key_findings AND near-empty synthesis memo."""
+        if out is None:
+            return True
+        findings = [str(f).strip() for f in (out.key_findings or []) if str(f).strip()]
+        synthesis = str(out.synthesis_markdown or "").strip()
+        return not findings and len(synthesis) < cfg.min_synthesis_chars
 
     async def _complete_with_degraded_retry(
         self,
@@ -827,12 +870,69 @@ class CognitionBrain(BrainInterface):
             "active_investigations": compact_investigations(context.active_investigations, max_items=2),
             "human_guidance": context.human_guidance[:4],
         }
-        return await self._gateway.complete_structured(
-            operation="brain_research",
-            system_prompt=system_prompt,
-            user_payload=payload,
-            schema_cls=BrainResearchOutput,
-        )
+        if not self.research_guard_enabled:
+            # Original (pre-V5.5.x) generation path: raw structured output, no guard.
+            return await self._gateway.complete_structured(
+                operation="brain_research",
+                system_prompt=system_prompt,
+                user_payload=payload,
+                schema_cls=BrainResearchOutput,
+            )
+
+        cfg = get_research_guard_config()
+        report = ResearchSynthesisReport()
+        candidate: BrainResearchOutput | None = None
+        try:
+            candidate = await self._gateway.complete_structured(
+                operation="brain_research",
+                system_prompt=system_prompt,
+                user_payload=payload,
+                schema_cls=BrainResearchOutput,
+            )
+        except BrainSchemaError:
+            candidate = None
+
+        # Bounded degraded retry for empty / schema-invalid / incomplete content
+        attempts_left = max(0, min(2, int(cfg.max_degraded_retries)))
+        while self._research_output_incomplete(candidate, cfg) and attempts_left > 0:
+            attempts_left -= 1
+            report.degraded_retry_count += 1
+            report.repair_notes.append("degraded compact-output retry for empty/incomplete synthesis")
+            try:
+                retried = await self._gateway.complete_structured(
+                    operation="brain_research",
+                    system_prompt=system_prompt + _DEGRADED_RESEARCH_RULE,
+                    user_payload=payload,
+                    schema_cls=BrainResearchOutput,
+                )
+            except BrainSchemaError:
+                retried = None
+            if retried is not None:
+                candidate = retried
+
+        # Incomplete-output degradation: deterministic bounded memo, never raises
+        if self._research_output_incomplete(candidate, cfg):
+            return degraded_research_output(
+                context.goal_title,
+                verdict=SYNTH_GUARD_DEGRADED,
+                usage=candidate.usage if candidate is not None else None,
+                report=report,
+            )
+
+        out = candidate
+        verdict = SYNTH_GUARD_OK
+        repaired_md, md_changed = repair_research_markdown(str(out.synthesis_markdown or ""), cfg.max_synthesis_chars)
+        if md_changed:
+            out = out.model_copy(update={"synthesis_markdown": repaired_md})
+            verdict = SYNTH_GUARD_TRUNCATED
+            report.repair_notes.append("repaired truncated synthesis markdown (bounded length / closed code fence)")
+        shortened, short_changed = shorten_research_for_output(out, cfg)
+        if short_changed:
+            out = shortened
+            if verdict == SYNTH_GUARD_OK:
+                verdict = SYNTH_GUARD_SHORTENED
+        report.verdict = verdict
+        return out.model_copy(update={"synthesis_guard": verdict, "synthesis_guard_report": report})
 
     async def reflect_on_system(self, context: MetaReflectionContext) -> MetaReflectionOutput:
         """Periodic Meta-Reflection Critic diagnosing system bottlenecks and bounded upgrades (V5.2 M4 + V5.3 M3/M4 + V5.4)."""
