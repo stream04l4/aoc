@@ -31,6 +31,7 @@ from app.cognition.interfaces import (
     CognitiveContext,
     EvaluationContext,
     EvaluationResult,
+    GUARD_FAIL_CLOSED,
     GoalProposal,
     MetaReflectionContext,
     OutputGuardReport,
@@ -55,6 +56,11 @@ from app.cognition.interfaces import (
 )
 from app.cognition.llm_adapter import BrainTimeoutError, OpenAICompatibleLLMAdapter
 from app.cognition.preflight import (
+    GUARD_EMPTY,
+    GUARD_MALFORMED_JSON,
+    GUARD_MISSING_FIELD,
+    GUARD_OVER_LENGTH,
+    GUARD_TRUNCATED,
     conservative_action_plan,
     conservative_goal_proposal,
     get_goal_plan_guard_config,
@@ -138,6 +144,18 @@ _DEGRADED_TIMEOUT_RULE = (
 _TIMEOUT_REASON_CODE = "LLM_TIMEOUT_DEGRADED"
 _TIMEOUT_BACKOFF_BASE_SECONDS = 0.25
 _TIMEOUT_BACKOFF_MAX_SECONDS = 1.0
+# Verdict codes that mark one goal/plan generation as FAILED (used by the
+# bounded per-operation failure counter; any other verdict counts as a pass).
+_GUARD_FAILURE_VERDICTS = frozenset({
+    GUARD_EMPTY,
+    GUARD_MALFORMED_JSON,
+    GUARD_OVER_LENGTH,
+    GUARD_TRUNCATED,
+    GUARD_MISSING_FIELD,
+    "LLM_SCHEMA_RETRY_EXHAUSTED",
+    _TIMEOUT_REASON_CODE,
+    GUARD_FAIL_CLOSED,
+})
 
 
 async def _timeout_backoff_sleep(retry_index: int) -> None:
@@ -200,6 +218,8 @@ class CognitionBrain(BrainInterface):
             self._gateway = gateway
         self._output_guard_enabled_override: bool | None = output_guard_enabled
         self._research_guard_enabled_override: bool | None = research_guard_enabled
+        # V5.5.x: bounded per-operation failure counters (op -> consecutive guarded fallbacks)
+        self._guard_failure_counts: dict[str, int] = {}
 
     @property
     def output_guard_enabled(self) -> bool:
@@ -212,6 +232,21 @@ class CognitionBrain(BrainInterface):
         if self._output_guard_enabled_override is None:
             return get_goal_plan_guard_config().enabled
         return self._output_guard_enabled_override
+
+    def _guard_fail_closed_armed(self, operation: str) -> int:
+        """Consecutive-failure count for one operation; >= max_consecutive_failures
+        means the next generation must fail closed WITHOUT any LLM call."""
+        consecutive = self._guard_failure_counts.get(operation, 0)
+        cap = max(1, int(get_goal_plan_guard_config().max_consecutive_failures))
+        return consecutive if consecutive >= cap else 0
+
+    def _record_guard_outcome(self, operation: str, failed: bool) -> int:
+        """Bounded failure counter: increments on a guarded fallback, resets on a clean pass."""
+        if failed:
+            self._guard_failure_counts[operation] = self._guard_failure_counts.get(operation, 0) + 1
+        else:
+            self._guard_failure_counts.pop(operation, None)
+        return self._guard_failure_counts.get(operation, 0)
 
     @property
     def research_guard_enabled(self) -> bool:
@@ -460,6 +495,20 @@ class CognitionBrain(BrainInterface):
                 payload["pending_self_edits"] = context.pending_self_edits[:3]
         if self.output_guard_enabled:
             report = OutputGuardReport()
+            fail_closed_hits = self._guard_fail_closed_armed("generate_goal")
+            if fail_closed_hits:
+                # Fail closed: repeated consecutive guarded fallbacks — skip the LLM
+                # entirely, return the conservative default, and self-clear the circuit.
+                self._guard_failure_counts.pop("generate_goal", None)
+                proposal = conservative_goal_proposal(
+                    drive_type=str(context.decision.selected_drive or ""),
+                    reason_code=GUARD_FAIL_CLOSED,
+                )
+                report.verdict = proposal.output_guard
+                report.consecutive_failures = fail_closed_hits
+                if not proposal.drive_type:
+                    proposal = proposal.model_copy(update={"drive_type": context.decision.selected_drive})
+                return proposal.model_copy(update={"output_guard_report": report})
             candidate, exhausted_on_timeout = await self._complete_with_degraded_retry(
                 operation="generate_goal",
                 system_prompt=system_prompt,
@@ -487,6 +536,9 @@ class CognitionBrain(BrainInterface):
                 )
             if not proposal.drive_type:
                 proposal = proposal.model_copy(update={"drive_type": context.decision.selected_drive})
+            report.consecutive_failures = self._record_guard_outcome(
+                "generate_goal", proposal.output_guard in _GUARD_FAILURE_VERDICTS
+            )
             return proposal.model_copy(update={"output_guard_report": report})
         else:
             # Original (pre-V5.5) generation path: raw structured output, no guard.
@@ -635,6 +687,15 @@ class CognitionBrain(BrainInterface):
         goal_title = str(context.goal.title or "") if context.goal else ""
         if self.output_guard_enabled:
             report = OutputGuardReport()
+            fail_closed_hits = self._guard_fail_closed_armed("plan")
+            if fail_closed_hits:
+                # Fail closed: repeated consecutive guarded fallbacks — skip the LLM
+                # entirely, return the conservative L0 default, self-clear the circuit.
+                self._guard_failure_counts.pop("plan", None)
+                plan_obj = conservative_action_plan(goal_title=goal_title, reason_code=GUARD_FAIL_CLOSED)
+                report.verdict = plan_obj.output_guard
+                report.consecutive_failures = fail_closed_hits
+                return plan_obj.model_copy(update={"output_guard_report": report})
             candidate, exhausted_on_timeout = await self._complete_with_degraded_retry(
                 operation="plan",
                 system_prompt=system_prompt,
@@ -653,6 +714,9 @@ class CognitionBrain(BrainInterface):
                     report.verdict = plan_obj.output_guard
             else:
                 plan_obj = protect_plan_output(candidate, goal_title=goal_title, report=report)
+            report.consecutive_failures = self._record_guard_outcome(
+                "plan", plan_obj.output_guard in _GUARD_FAILURE_VERDICTS
+            )
             return plan_obj.model_copy(update={"output_guard_report": report})
         # Original (pre-V5.5) generation path: raw structured output, no guard.
         return await self._gateway.complete_structured(

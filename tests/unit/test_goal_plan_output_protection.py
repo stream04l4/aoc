@@ -17,6 +17,7 @@ from app.cognition.interfaces import (
     ActionPlan,
     BrainSchemaError,
     CognitiveContext,
+    GUARD_FAIL_CLOSED,
     GoalProposal,
 )
 from app.cognition.preflight import (
@@ -322,3 +323,130 @@ async def test_brain_plan_falls_back_on_schema_error():
     assert result.goal_title == "正常目标"  # carried over from context.goal
     assert result.execution_mode == "brain_research"
     assert result.permission_level == PermissionLevel.L0.value
+
+
+# --- d1a982e099: explicit empty / truncated JSON rejection (fail-closed dispatch) ---
+
+def test_empty_json_rejected_never_dispatched():
+    for raw in ("", "   ", "{}"):
+        goal_result = protect_goal_output(raw, drive_type="curiosity")
+        assert goal_result.output_guard in {"EMPTY_OUTPUT", "MISSING_REQUIRED_FIELD"}
+        assert goal_result.title == CONSERVATIVE_GOAL_TITLE
+
+        plan_result = protect_plan_output(raw)
+        assert plan_result.output_guard in {"EMPTY_OUTPUT", "MISSING_REQUIRED_FIELD"}
+        assert plan_result.objective == CONSERVATIVE_PLAN_OBJECTIVE
+        assert plan_result.execution_mode == "brain_research"
+        assert plan_result.assigned_agent == "brain_research"
+        assert plan_result.permission_level == PermissionLevel.L0.value
+        assert plan_result.timeout_seconds <= 240
+
+
+def test_truncated_json_rejected_never_dispatched():
+    truncated_goal = '{"title": '  # no complete member: cannot be safely repaired
+    goal_result = protect_goal_output(truncated_goal, drive_type="reproduction")
+    assert goal_result.output_guard == "TRUNCATED"
+    assert goal_result.title == CONSERVATIVE_GOAL_TITLE
+
+    truncated_plan = (
+        '{"goal_title": "t", "objective": "只读观察", "verification": [{"kind": "non_empty_out'
+    )
+    plan_result = protect_plan_output(truncated_plan, goal_title="t")
+    assert plan_result.objective == CONSERVATIVE_PLAN_OBJECTIVE
+    assert plan_result.execution_mode == "brain_research"
+    assert plan_result.permission_level == PermissionLevel.L0.value
+
+
+class _PersistentFailGateway(_StubGateway):
+    """Always raises BrainSchemaError; counts gateway calls to prove fail-closed skips the LLM."""
+
+    def __init__(self) -> None:
+        super().__init__("schema_error")
+        self.calls = 0
+
+    async def complete_structured(
+        self,
+        operation: str,
+        system_prompt: str,
+        user_payload: dict[str, Any],
+        schema_cls: type,
+        **kwargs: Any,
+    ):
+        self.calls += 1
+        raise BrainSchemaError("simulated persistent schema failure")
+
+
+class _FlakyGateway(LLMGatewayInterface):
+    """Fails the first two structured calls, then returns a valid goal (counter reset)."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def complete_structured(
+        self,
+        operation: str,
+        system_prompt: str,
+        user_payload: dict[str, Any],
+        schema_cls: type,
+        **kwargs: Any,
+    ):
+        self.calls += 1
+        if self.calls <= 2:
+            raise BrainSchemaError("simulated transient schema failure")
+        return GoalProposal(title="正常目标", description="正常描述", drive_type="curiosity")
+
+    async def health_check(self) -> dict[str, Any]:
+        return {"available": True, "latency_ms": 0.0, "status_code": 200}
+
+    async def record_external_usage(
+        self,
+        source: str,
+        total_tokens: int,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        seconds: float = 0.0,
+        cycle_id=None,
+        task_id=None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        return None
+
+
+async def test_goal_generation_failure_counter_fails_closed_without_llm_call():
+    set_goal_plan_guard_config(GoalPlanOutputGuardConfig(max_consecutive_failures=2))
+    gateway = _PersistentFailGateway()
+    brain = CognitionBrain(gateway)
+
+    first = await brain.generate_goal(_make_context())
+    assert first.output_guard == "LLM_SCHEMA_RETRY_EXHAUSTED"
+    assert first.output_guard_report.consecutive_failures == 1
+    assert gateway.calls == 2  # initial attempt + 1 bounded degraded retry
+
+    second = await brain.generate_goal(_make_context())
+    assert second.output_guard_report.consecutive_failures == 2
+    assert gateway.calls == 4
+
+    third = await brain.generate_goal(_make_context())
+    assert third.output_guard == GUARD_FAIL_CLOSED
+    assert third.title == CONSERVATIVE_GOAL_TITLE
+    assert third.output_guard_report.consecutive_failures == 2
+    assert gateway.calls == 4, "fail-closed generation must not call the LLM at all"
+
+    fourth = await brain.generate_goal(_make_context())
+    assert gateway.calls == 6, "self-clearing circuit: bounded probing resumes after the fail-closed round"
+
+
+async def test_goal_generation_failure_counter_resets_on_clean_output():
+    set_goal_plan_guard_config(GoalPlanOutputGuardConfig(max_consecutive_failures=2))
+    gateway = _FlakyGateway()
+    brain = CognitionBrain(gateway)
+
+    first = await brain.generate_goal(_make_context())
+    assert first.output_guard == "LLM_SCHEMA_RETRY_EXHAUSTED"
+    assert first.output_guard_report.consecutive_failures == 1
+    assert gateway.calls == 2
+
+    second = await brain.generate_goal(_make_context())
+    assert second.title == "正常目标"
+    assert second.output_guard_report.consecutive_failures == 0
+    assert second.output_guard_report.verdict in ("", "OK")

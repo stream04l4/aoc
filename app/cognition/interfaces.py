@@ -64,6 +64,9 @@ class OutputGuardReport(BaseModel):
     repair_count: int = 0
     degraded_retry_count: int = 0
     verdict: str = ""
+    # V5.5.x: consecutive guarded-fallback count for this operation's generation
+    # (failure counter: 0 = clean pass, resets on any non-fallback generation)
+    consecutive_failures: int = 0
 
 
 class GoalProposal(BaseModel):
@@ -204,6 +207,9 @@ SOFT_TITLE_FIELD_CHARS = 120
 
 DEFAULT_GOAL_REQUIRED_FIELDS: tuple[str, ...] = ("title", "description")
 DEFAULT_PLAN_REQUIRED_FIELDS: tuple[str, ...] = ("goal_title", "objective")
+# V5.5.x: fail-closed escalation verdict — emitted when repeated consecutive
+# guarded fallbacks force generation to skip the LLM entirely.
+GUARD_FAIL_CLOSED = "FAIL_CLOSED_REPEATED_FAILURE"
 
 
 class GoalPlanOutputGuardConfig(BaseModel):
@@ -220,6 +226,10 @@ class GoalPlanOutputGuardConfig(BaseModel):
     plan_required_fields: tuple[str, ...] = DEFAULT_PLAN_REQUIRED_FIELDS
     # V5.5: bounded degraded (compact-prompt) retries for empty/truncated content (0 disables)
     max_degraded_retries: int = 1
+    # V5.5.x: fail-closed escalation — after this many consecutive guarded fallbacks,
+    # the next generation skips the LLM entirely and returns the conservative default
+    # (self-clearing circuit: the counter resets on the skipped generation)
+    max_consecutive_failures: int = Field(default=3, ge=1, le=10)
 
 
 class CognitiveContext(BaseModel):

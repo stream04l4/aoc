@@ -245,6 +245,10 @@ class DriveArbitrator:
 #                        subtasks with reduced per-subtask timeouts
 #   3. degraded_retry -> anything else becomes one bounded degraded retry with
 #                        a reduced timeout and a minimal-scope expectation
+#   Finite retry cap: each task key may be rerouted at most
+#     TimeoutRerouteConfig.max_reroutes times (bounded ledger in TimeoutRerouter).
+#     Once exhausted the decision is mode="none" with reason_code
+#     TIMEOUT_REROUTE_RETRY_EXHAUSTED (explicit, never silent, never unbounded).
 #
 # Reversible: TimeoutRerouteConfig(enabled=False) (or config.enabled=False at
 # the process level) restores the pre-reroute behavior (decision.mode == "none").
@@ -269,6 +273,7 @@ TIMEOUT_REROUTE_SPLIT = "TIMEOUT_REROUTE_SPLIT"
 TIMEOUT_REROUTE_DEGRADED_RETRY = "TIMEOUT_REROUTE_DEGRADED_RETRY"
 TIMEOUT_NO_REROUTE = "TIMEOUT_NO_REROUTE"
 TIMEOUT_REROUTE_DISABLED = "TIMEOUT_REROUTE_DISABLED"
+TIMEOUT_REROUTE_RETRY_EXHAUSTED = "TIMEOUT_REROUTE_RETRY_EXHAUSTED"
 
 REROUTE_MODE_NONE = "none"
 REROUTE_MODE_RESEARCH = "research"
@@ -291,6 +296,9 @@ class TimeoutRerouteConfig(BaseModel):
     degraded_timeout_ratio: float = Field(default=0.75, ge=0.25, le=0.95)
     # long-text split fallback threshold when no success_criteria/steps exist
     split_min_text_chars: int = 160
+    # finite reroute budget per task: at most this many bounded reroutes per task key
+    # before the rerouter fails closed with TIMEOUT_REROUTE_RETRY_EXHAUSTED
+    max_reroutes: int = Field(default=2, ge=1, le=5)
 
 
 _timeout_reroute_config = TimeoutRerouteConfig()
@@ -340,6 +348,10 @@ class TimeoutRerouteDecision(BaseModel):
     new_timeout_seconds: int = 0
     split_tasks: list[TimeoutSplitTask] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+    # finite retry cap telemetry: prior reroutes already granted for this task key,
+    # and the cap that bound them (0 when no ledger/limit was applied)
+    prior_reroutes: int = 0
+    reroute_cap: int = 0
 
 
 def _clamp_reroute_timeout(value: float | int, cfg: TimeoutRerouteConfig) -> int:
@@ -364,6 +376,7 @@ def compute_timeout_reroute(
     execution: Mapping[str, Any] | None,
     plan: Mapping[str, Any] | None = None,
     config: TimeoutRerouteConfig | None = None,
+    prior_reroutes: int = 0,
 ) -> TimeoutRerouteDecision:
     """Deterministically decide how to reroute one timed-out code-execution attempt.
 
@@ -371,7 +384,11 @@ def compute_timeout_reroute(
     timeout_seconds / agent_id / error / optional objective). ``plan`` is the
     originating ActionPlan row (execution_mode / assigned_agent / objective /
     description / goal_title / success_criteria / steps / permission_level).
-    Never raises; disabled or non-applicable inputs yield ``mode="none"``.
+    ``prior_reroutes`` is how many bounded reroutes this task already consumed;
+    at/over ``config.max_reroutes`` the decision is ``mode="none"`` with
+    reason_code ``TIMEOUT_REROUTE_RETRY_EXHAUSTED`` (finite cap, explicit — never
+    silent, never unbounded). Never raises; disabled or non-applicable inputs
+    yield ``mode="none"``.
     """
     cfg = config or _timeout_reroute_config
     execution = dict(execution or {})
@@ -403,6 +420,8 @@ def compute_timeout_reroute(
         original_assigned_agent=agent,
         original_timeout_seconds=timeout_seconds,
     )
+    base.prior_reroutes = max(0, int(prior_reroutes))
+    base.reroute_cap = max(1, int(cfg.max_reroutes))
     if not timed_out:
         return base.model_copy(update={"reason_code": TIMEOUT_NO_REROUTE, "notes": ["execution did not time out; nothing to reroute"]})
     if not is_code_exec:
@@ -410,6 +429,17 @@ def compute_timeout_reroute(
             update={
                 "reason_code": TIMEOUT_NO_REROUTE,
                 "notes": [f"non code-execution mode '{mode or 'unknown'}'; research/skill modes are not rerouted again"],
+            }
+        )
+
+    if base.prior_reroutes >= base.reroute_cap:
+        return base.model_copy(
+            update={
+                "reason_code": TIMEOUT_REROUTE_RETRY_EXHAUSTED,
+                "notes": [
+                    f"bounded retry cap reached: {base.prior_reroutes} prior reroute(s) >= max_reroutes {base.reroute_cap}; "
+                    "no further same-scope reroute — escalate for human/evaluator review instead of retrying again"
+                ],
             }
         )
 
@@ -515,10 +545,40 @@ def compute_timeout_reroute(
 
 
 class TimeoutRerouter:
-    """Convenience wrapper so the orchestration layer can hold a configured rerouter instance."""
+    """Configured rerouter instance with a bounded per-task reroute ledger.
+
+    The orchestration layer calls ``decide(execution, plan, key=task_key)`` for
+    every timed-out code-execution attempt. Each granted reroute consumes one
+    unit of the task's finite budget (``config.max_reroutes``); once exhausted,
+    further timeouts for the same key yield ``mode="none"`` with
+    ``reason_code=TIMEOUT_REROUTE_RETRY_EXHAUSTED`` — explicit, bounded, and
+    never unbounded. Call ``reset(key)`` when a task completes/cancels so the
+    budget is restored; decisions without a ``key`` remain stateless.
+    """
 
     def __init__(self, config: TimeoutRerouteConfig | None = None) -> None:
         self.config = config or get_timeout_reroute_config()
+        self._reroute_counts: dict[str, int] = {}
 
-    def decide(self, execution: Mapping[str, Any] | None, plan: Mapping[str, Any] | None = None) -> TimeoutRerouteDecision:
-        return compute_timeout_reroute(execution, plan=plan, config=self.config)
+    def decide(
+        self,
+        execution: Mapping[str, Any] | None,
+        plan: Mapping[str, Any] | None = None,
+        key: str | None = None,
+    ) -> TimeoutRerouteDecision:
+        prior = self._reroute_counts.get(key, 0) if key else 0
+        decision = compute_timeout_reroute(execution, plan=plan, config=self.config, prior_reroutes=prior)
+        if key and decision.reroute:
+            self._reroute_counts[key] = prior + 1
+        return decision
+
+    def reroute_count(self, key: str) -> int:
+        """Reroutes granted so far for one task key (0 when unknown)."""
+        return self._reroute_counts.get(key, 0)
+
+    def reset(self, key: str | None = None) -> None:
+        """Restore the reroute budget for one task key (or all keys when key=None)."""
+        if key is None:
+            self._reroute_counts.clear()
+        else:
+            self._reroute_counts.pop(key, None)
