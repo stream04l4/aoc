@@ -32,6 +32,7 @@ from app.cognition.interfaces import (
     EvaluationResult,
     GoalProposal,
     MetaReflectionContext,
+    OutputGuardReport,
     MetaReflectionOutput,
     ResearchSynthesisContext,
     SelfEditReviewContext,
@@ -99,6 +100,13 @@ def _fence_untrusted_observation(obs_dict: dict[str, Any]) -> dict[str, Any]:
     return fenced
 
 
+_DEGRADED_OUTPUT_RULE = (
+    "\n\n[DEGRADED OUTPUT MODE - BOUNDED RETRY] The previous response was empty or truncated. "
+    "Respond with the MINIMAL compact JSON object ONLY: keep every text field <= 40 characters, "
+    "omit all optional fields, no markdown fences, no prose, total output <= 400 characters."
+)
+
+
 class CognitionBrain(BrainInterface):
     def __init__(
         self,
@@ -126,6 +134,49 @@ class CognitionBrain(BrainInterface):
         if self._output_guard_enabled_override is None:
             return get_goal_plan_guard_config().enabled
         return self._output_guard_enabled_override
+
+    async def _complete_with_degraded_retry(
+        self,
+        *,
+        operation: str,
+        system_prompt: str,
+        user_payload: dict[str, Any],
+        schema_cls: type,
+        report: OutputGuardReport,
+    ) -> Any | None:
+        """Structured LLM call with a bounded degraded retry for empty/truncated content.
+
+        Returns the validated model, or ``None`` when the initial call AND every bounded
+        degraded retry failed with BrainSchemaError. Each degraded retry re-requests the
+        same operation with a compact-output instruction and increments ``report.retry_count``
+        and ``report.degraded_retry_count``. The retry budget is
+        ``GoalPlanOutputGuardConfig.max_degraded_retries`` (default 1, hard-capped at 2).
+        The original retry behavior (gateway-internal schema retries, error propagation
+        when the guard switch is disabled) is untouched.
+        """
+        try:
+            return await self._gateway.complete_structured(
+                operation=operation,
+                system_prompt=system_prompt,
+                user_payload=user_payload,
+                schema_cls=schema_cls,
+            )
+        except BrainSchemaError:
+            pass
+        max_degraded = max(0, min(2, int(get_goal_plan_guard_config().max_degraded_retries)))
+        for _ in range(max_degraded):
+            report.retry_count += 1
+            report.degraded_retry_count += 1
+            try:
+                return await self._gateway.complete_structured(
+                    operation=operation,
+                    system_prompt=system_prompt + _DEGRADED_OUTPUT_RULE,
+                    user_payload=user_payload,
+                    schema_cls=schema_cls,
+                )
+            except BrainSchemaError:
+                continue
+        return None
 
     async def assess(
         self,
@@ -288,19 +339,29 @@ class CognitionBrain(BrainInterface):
             if context.pending_self_edits:
                 payload["pending_self_edits"] = context.pending_self_edits[:3]
         if self.output_guard_enabled:
-            try:
-                proposal = await self._gateway.complete_structured(
-                    operation="generate_goal",
-                    system_prompt=system_prompt,
-                    user_payload=payload,
-                    schema_cls=GoalProposal,
-                )
-            except BrainSchemaError:
+            report = OutputGuardReport()
+            candidate = await self._complete_with_degraded_retry(
+                operation="generate_goal",
+                system_prompt=system_prompt,
+                user_payload=payload,
+                schema_cls=GoalProposal,
+                report=report,
+            )
+            if candidate is None:
                 proposal = conservative_goal_proposal(
                     drive_type=str(context.decision.selected_drive or ""),
                     reason_code="LLM_SCHEMA_RETRY_EXHAUSTED",
                 )
-            proposal = protect_goal_output(proposal, drive_type=str(context.decision.selected_drive or ""))
+                report.verdict = proposal.output_guard
+            else:
+                proposal = protect_goal_output(
+                    candidate,
+                    drive_type=str(context.decision.selected_drive or ""),
+                    report=report,
+                )
+            if not proposal.drive_type:
+                proposal = proposal.model_copy(update={"drive_type": context.decision.selected_drive})
+            return proposal.model_copy(update={"output_guard_report": report})
         else:
             # Original (pre-V5.5) generation path: raw structured output, no guard.
             proposal = await self._gateway.complete_structured(
@@ -447,19 +508,23 @@ class CognitionBrain(BrainInterface):
                 payload["pending_self_edits"] = context.pending_self_edits[:3]
         goal_title = str(context.goal.title or "") if context.goal else ""
         if self.output_guard_enabled:
-            try:
-                plan_obj = await self._gateway.complete_structured(
-                    operation="plan",
-                    system_prompt=system_prompt,
-                    user_payload=payload,
-                    schema_cls=ActionPlan,
-                )
-            except BrainSchemaError:
+            report = OutputGuardReport()
+            candidate = await self._complete_with_degraded_retry(
+                operation="plan",
+                system_prompt=system_prompt,
+                user_payload=payload,
+                schema_cls=ActionPlan,
+                report=report,
+            )
+            if candidate is None:
                 plan_obj = conservative_action_plan(
                     goal_title=goal_title,
                     reason_code="LLM_SCHEMA_RETRY_EXHAUSTED",
                 )
-            return protect_plan_output(plan_obj, goal_title=goal_title)
+                report.verdict = plan_obj.output_guard
+            else:
+                plan_obj = protect_plan_output(candidate, goal_title=goal_title, report=report)
+            return plan_obj.model_copy(update={"output_guard_report": report})
         # Original (pre-V5.5) generation path: raw structured output, no guard.
         return await self._gateway.complete_structured(
             operation="plan",

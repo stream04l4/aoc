@@ -139,11 +139,13 @@ async def test_brain_plan_empty_llm_output_falls_back():
 
 # --- 2. truncated structured output --------------------------------------------
 
-def test_truncated_structured_goal_output_falls_back():
+def test_truncated_structured_goal_output_repaired_safely():
     truncated = '{"title": "研究 AOC 认知架构", "description": "深入分析 goal/plan 生成链路的确定性'
     result = protect_goal_output(truncated, drive_type="reproduction")
-    assert result.title == CONSERVATIVE_GOAL_TITLE
-    assert result.output_guard == "TRUNCATED"
+    # Safe structural repair closes the unterminated candidate and preserves content
+    assert result.title == "研究 AOC 认知架构"
+    assert result.description == "深入分析 goal/plan 生成链路的确定性"
+    assert result.output_guard == "REPAIRED"
     assert result.drive_type == "reproduction"
 
 

@@ -30,6 +30,7 @@ from app.cognition.interfaces import (
     ActionPlan,
     GoalPlanOutputGuardConfig,
     GoalProposal,
+    OutputGuardReport,
 )
 from app.core.enums import PermissionLevel
 from app.governance.interfaces import BudgetStatus, PolicyVerdict
@@ -343,6 +344,7 @@ GUARD_MALFORMED_JSON = "MALFORMED_JSON"
 GUARD_TRUNCATED = "TRUNCATED"
 GUARD_MISSING_FIELD = "MISSING_REQUIRED_FIELD"
 GUARD_SHORTENED = "SHORTENED"
+GUARD_REPAIRED = "REPAIRED"
 
 CONSERVATIVE_GOAL_TITLE = "保守短目标：只读观察"
 CONSERVATIVE_GOAL_DESCRIPTION = (
@@ -466,6 +468,83 @@ def extract_candidate_json(raw: str) -> str | None:
             if depth == 0:
                 return text[start : idx + 1]
     return None
+
+
+def repair_candidate_json(raw: str) -> str | None:
+    """Deterministic, safe structural repair for truncated/malformed JSON candidates.
+
+    Bounded single-pass repair that NEVER invents content:
+      - closes an unterminated string literal and unbalanced ``{``/``[`` containers,
+      - trims a dangling incomplete tail (bare trailing comma, dangling colon, or a
+        key without value) by falling back to the last complete top-level member,
+      - returns the repaired text ONLY when it parses to a top-level JSON object.
+    Returns ``None`` when no safe repair exists (empty input, no object anchor, stray
+    closing bracket, or unparseable after closing/trimming).
+    """
+    text = (raw or "").strip()
+    start = text.find("{")
+    if start == -1:
+        return None
+    segment = text[start:]
+
+    out: list[str] = []
+    stack: list[str] = []
+    in_string = False
+    escape = False
+    last_complete = -1  # len(out) right after a complete top-level member
+    for ch in segment:
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            continue
+        if ch in "{[":
+            stack.append(ch)
+            out.append(ch)
+            continue
+        if ch in "}]":
+            if not stack:
+                return None  # stray closing bracket: malformed beyond safe repair
+            stack.pop()
+            out.append(ch)
+            if len(stack) == 1:
+                last_complete = len(out)  # top-level member (container value) closed
+            continue
+        if ch == "," and len(stack) == 1:
+            last_complete = len(out)  # previous top-level scalar/member value complete
+        out.append(ch)
+
+    if in_string:
+        out.append('"')
+    out.extend("}" if ch == "{" else "]" for ch in reversed(stack))
+    if not out:
+        return None
+    candidates = ["".join(out)]
+    if last_complete > 0:
+        candidates.append("".join(out[:last_complete]) + "}")
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return candidate
+    return None
+
+
+def _repaired_plan_is_safe(plan: ActionPlan) -> bool:
+    """A repaired plan is only safe when preflight would not reject its verification kinds."""
+    return all(
+        str(spec.kind or "").strip() in _ALLOWED_VERIFICATION_KINDS for spec in (plan.verification or [])
+    )
 
 
 def guard_candidate_output(
@@ -650,28 +729,63 @@ def protect_goal_output(
     *,
     drive_type: str = "",
     config: GoalPlanOutputGuardConfig | None = None,
+    report: OutputGuardReport | None = None,
 ) -> GoalProposal:
     """Guard a goal candidate before acceptance; never raises.
 
     Passing candidates are returned (with short-conclusion shortening applied);
-    empty/oversized/truncated/malformed/field-missing candidates are replaced
-    by the conservative short fallback goal.
+    truncated/malformed raw candidates are first offered a safe structural repair
+    (``GUARD_REPAIRED``); empty/oversized/unrepairable/field-missing candidates are
+    replaced by the conservative short fallback goal. When ``report`` is provided,
+    repair/verdict telemetry is accumulated on it.
     """
     cfg = config or _goal_plan_guard_config
     model = _coerce_goal_model(candidate)
+    repaired = False
+    if model is None and cfg.enabled and isinstance(candidate, str):
+        repaired_text = repair_candidate_json(candidate)
+        if repaired_text is not None:
+            try:
+                data = json.loads(repaired_text)
+                if isinstance(data, dict):
+                    model = GoalProposal.model_validate(data)
+                    repaired = True
+            except (ValidationError, json.JSONDecodeError, ValueError, TypeError):
+                model = None
+    if model is not None and repaired and not model.drive_type and drive_type:
+        model = model.model_copy(update={"drive_type": drive_type})
     if model is None:
         raw = candidate if isinstance(candidate, str) else _dump_candidate(candidate)
         verdict = guard_candidate_output(raw, kind="goal", config=cfg)
-        return conservative_goal_proposal(drive_type=drive_type, reason_code=verdict.reason_code)
+        fallback = conservative_goal_proposal(drive_type=drive_type, reason_code=verdict.reason_code)
+        if report is not None:
+            report.verdict = fallback.output_guard
+        return fallback
     if not cfg.enabled:
+        if report is not None:
+            report.verdict = GUARD_DISABLED
         return model
     verdict = guard_candidate_output(_dump_candidate(model), kind="goal", config=cfg)
     if not verdict.ok:
-        return conservative_goal_proposal(drive_type=drive_type, reason_code=verdict.reason_code)
+        fallback = conservative_goal_proposal(drive_type=drive_type, reason_code=verdict.reason_code)
+        if report is not None:
+            report.verdict = fallback.output_guard
+        return fallback
+    guard_code = ""
+    if repaired:
+        guard_code = GUARD_REPAIRED
+        if report is not None:
+            report.repair_count += 1
     shortened = shorten_goal_for_output(model, cfg)
-    if shortened is model:
-        return model
-    return shortened.model_copy(update={"output_guard": GUARD_SHORTENED})
+    if shortened is not model:
+        model = shortened
+        if not guard_code:
+            guard_code = GUARD_SHORTENED
+    if report is not None:
+        report.verdict = guard_code or GUARD_OK
+    if guard_code:
+        model = model.model_copy(update={"output_guard": guard_code})
+    return model
 
 
 def protect_plan_output(
@@ -679,25 +793,61 @@ def protect_plan_output(
     *,
     goal_title: str = "",
     config: GoalPlanOutputGuardConfig | None = None,
+    report: OutputGuardReport | None = None,
 ) -> ActionPlan:
     """Guard a plan candidate before acceptance; never raises.
 
     Passing candidates are returned (with short-conclusion shortening applied);
-    empty/oversized/truncated/malformed/field-missing candidates are replaced
+    truncated/malformed raw candidates are first offered a safe structural repair
+    (``GUARD_REPAIRED``; a repaired plan must keep only preflight-legal verification
+    kinds); empty/oversized/unrepairable/field-missing candidates are replaced
     by the conservative short fallback plan (kernel-hosted L0 brain_research).
+    When ``report`` is provided, repair/verdict telemetry is accumulated on it.
     """
     cfg = config or _goal_plan_guard_config
     model = _coerce_plan_model(candidate)
+    repaired = False
+    if model is None and cfg.enabled and isinstance(candidate, str):
+        repaired_text = repair_candidate_json(candidate)
+        if repaired_text is not None:
+            try:
+                data = json.loads(repaired_text)
+                if isinstance(data, dict):
+                    candidate_plan = ActionPlan.model_validate(data)
+                    if _repaired_plan_is_safe(candidate_plan):
+                        model = candidate_plan
+                        repaired = True
+            except (ValidationError, json.JSONDecodeError, ValueError, TypeError):
+                model = None
     if model is None:
         raw = candidate if isinstance(candidate, str) else _dump_candidate(candidate)
         verdict = guard_candidate_output(raw, kind="plan", config=cfg)
-        return conservative_action_plan(goal_title=goal_title, reason_code=verdict.reason_code)
+        fallback = conservative_action_plan(goal_title=goal_title, reason_code=verdict.reason_code)
+        if report is not None:
+            report.verdict = fallback.output_guard
+        return fallback
     if not cfg.enabled:
+        if report is not None:
+            report.verdict = GUARD_DISABLED
         return model
     verdict = guard_candidate_output(_dump_candidate(model), kind="plan", config=cfg)
     if not verdict.ok:
-        return conservative_action_plan(goal_title=goal_title, reason_code=verdict.reason_code)
+        fallback = conservative_action_plan(goal_title=goal_title, reason_code=verdict.reason_code)
+        if report is not None:
+            report.verdict = fallback.output_guard
+        return fallback
+    guard_code = ""
+    if repaired:
+        guard_code = GUARD_REPAIRED
+        if report is not None:
+            report.repair_count += 1
     shortened = shorten_plan_for_output(model, cfg)
-    if shortened is model:
-        return model
-    return shortened.model_copy(update={"output_guard": GUARD_SHORTENED})
+    if shortened is not model:
+        model = shortened
+        if not guard_code:
+            guard_code = GUARD_SHORTENED
+    if report is not None:
+        report.verdict = guard_code or GUARD_OK
+    if guard_code:
+        model = model.model_copy(update={"output_guard": guard_code})
+    return model

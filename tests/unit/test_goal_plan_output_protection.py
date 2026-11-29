@@ -82,11 +82,23 @@ def test_empty_plan_content_falls_back_to_conservative_short_plan():
 
 # --- truncation ---------------------------------------------------------------
 
-def test_truncated_goal_json_falls_back():
+def test_truncated_goal_json_repaired_safely():
     truncated = '{"title": "研究 AOC 认知架构", "description": "深入分析 goal/plan 生成链路的确定性'
     assert guard_candidate_output(truncated, kind="goal").reason_code == "TRUNCATED"
     result = protect_goal_output(truncated, drive_type="reproduction")
+    # Safe structural repair: unterminated candidate is closed and original content preserved
+    assert result.title == "研究 AOC 认知架构"
+    assert result.description == "深入分析 goal/plan 生成链路的确定性"
+    assert result.output_guard == "REPAIRED"
+    assert result.drive_type == "reproduction"
+
+
+def test_unrepairable_truncated_goal_json_falls_back():
+    truncated = '{"title": '  # no complete top-level member: cannot be safely repaired
+    assert guard_candidate_output(truncated, kind="goal").reason_code == "TRUNCATED"
+    result = protect_goal_output(truncated, drive_type="reproduction")
     assert result.title == CONSERVATIVE_GOAL_TITLE
+    assert result.output_guard == "TRUNCATED"
     assert result.drive_type == "reproduction"
 
 

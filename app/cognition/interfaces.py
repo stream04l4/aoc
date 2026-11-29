@@ -48,6 +48,24 @@ class AssessmentResult(BaseModel):
         return clamp01(v)
 
 
+class OutputGuardReport(BaseModel):
+    """Bounded-output guard telemetry for one goal/plan generation (V5.5.1).
+
+    Emitted on every guarded generation via ``GoalProposal.output_guard_report`` /
+    ``ActionPlan.output_guard_report``:
+      - retry_count:          total extra brain-level LLM calls for this generation
+      - repair_count:         safe structural repairs applied to the candidate text
+      - degraded_retry_count: bounded degraded (compact-prompt) retries performed for
+                              empty or truncated content (<= config.max_degraded_retries)
+      - verdict:              final guard verdict code (mirrors the ``output_guard`` field)
+    """
+
+    retry_count: int = 0
+    repair_count: int = 0
+    degraded_retry_count: int = 0
+    verdict: str = ""
+
+
 class GoalProposal(BaseModel):
     should_act: bool = True
     title: str = ""
@@ -73,6 +91,8 @@ class GoalProposal(BaseModel):
     investigation_action: dict[str, Any] | None = None
     # V5.5: bounded-output guard verdict code (empty = candidate passed as-is)
     output_guard: str = ""
+    # V5.5: bounded-output guard telemetry (retry_count / repair_count / degraded_retry_count)
+    output_guard_report: OutputGuardReport = Field(default_factory=OutputGuardReport)
     usage: LLMUsage = Field(default_factory=LLMUsage)
 
     @field_validator("predicted_ig")
@@ -127,6 +147,8 @@ class ActionPlan(BaseModel):
     rationale: str = ""
     # V5.5: bounded-output guard verdict code (empty = candidate passed as-is)
     output_guard: str = ""
+    # V5.5: bounded-output guard telemetry (retry_count / repair_count / degraded_retry_count)
+    output_guard_report: OutputGuardReport = Field(default_factory=OutputGuardReport)
     usage: LLMUsage = Field(default_factory=LLMUsage)
 
     @field_validator("execution_mode", mode="before")
@@ -196,6 +218,8 @@ class GoalPlanOutputGuardConfig(BaseModel):
     soft_title_field_chars: int = SOFT_TITLE_FIELD_CHARS
     goal_required_fields: tuple[str, ...] = DEFAULT_GOAL_REQUIRED_FIELDS
     plan_required_fields: tuple[str, ...] = DEFAULT_PLAN_REQUIRED_FIELDS
+    # V5.5: bounded degraded (compact-prompt) retries for empty/truncated content (0 disables)
+    max_degraded_retries: int = 1
 
 
 class CognitiveContext(BaseModel):
