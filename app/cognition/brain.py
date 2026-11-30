@@ -68,10 +68,14 @@ from app.cognition.preflight import (
     conservative_action_plan,
     conservative_goal_proposal,
     get_goal_plan_guard_config,
+    gateway_validate_candidate,
+    get_structured_output_gateway_config,
     is_structured_output_preflight_enabled,
+    is_structured_output_gateway_enabled,
     protect_goal_output,
     protect_plan_output,
     structured_output_preflight,
+    trim_prompt_for_gateway,
 )
 from app.core.enums import PermissionLevel
 from app.drives.arbitration import CODE_EXECUTION_MODES, derive_code_execution_timeout
@@ -243,6 +247,7 @@ class CognitionBrain(BrainInterface):
         *,
         output_guard_enabled: bool | None = None,
         research_guard_enabled: bool | None = None,
+        structured_output_gateway_enabled: bool | None = None,
     ) -> None:
         if isinstance(gateway, OpenAICompatibleLLMAdapter):
             self._gateway: LLMGatewayInterface = LLMGateway(
@@ -253,6 +258,7 @@ class CognitionBrain(BrainInterface):
             self._gateway = gateway
         self._output_guard_enabled_override: bool | None = output_guard_enabled
         self._research_guard_enabled_override: bool | None = research_guard_enabled
+        self._structured_output_gateway_enabled_override: bool | None = structured_output_gateway_enabled
         # V5.5.x: bounded per-operation failure counters (op -> consecutive guarded fallbacks)
         self._guard_failure_counts: dict[str, int] = {}
 
@@ -267,6 +273,20 @@ class CognitionBrain(BrainInterface):
         if self._output_guard_enabled_override is None:
             return get_goal_plan_guard_config().enabled
         return self._output_guard_enabled_override
+
+    @property
+    def structured_output_gateway_enabled(self) -> bool:
+        """V5.5.x: switchable bounded structured-output gateway for goal/plan generation.
+
+        None (default) follows the process-level StructuredOutputGatewayConfig.enabled
+        or the AOC_STRUCTURED_OUTPUT_GATEWAY env var (safe OFF); explicit False
+        restores the original guarded generation path (no prompt trimming, no
+        gateway timeout budget, no gateway regeneration); explicit True forces
+        the gateway path.
+        """
+        if self._structured_output_gateway_enabled_override is None:
+            return is_structured_output_gateway_enabled()
+        return self._structured_output_gateway_enabled_override
 
     def _guard_fail_closed_armed(self, operation: str) -> int:
         """Consecutive-failure count for one operation; >= max_consecutive_failures
@@ -401,6 +421,93 @@ class CognitionBrain(BrainInterface):
                 last_was_timeout = False
                 continue
         return None, last_was_timeout
+
+    async def _gateway_bounded_call(
+        self,
+        *,
+        operation: str,
+        system_prompt: str,
+        user_payload: dict[str, Any],
+        schema_cls: type,
+        timeout_seconds: float,
+    ) -> tuple[Any | None, str | None]:
+        """One LLM call under the gateway's bounded timeout budget.
+
+        Returns ``(model, None)`` on success, ``(None, "timeout")`` when the
+        bounded wait expires, and ``(None, "schema_error")`` when the adapter
+        exhausts its internal schema retries (invalid or truncated JSON).
+        Other errors (budget, circuit breaker) propagate exactly as in the
+        original path. Never waits unbounded.
+        """
+        try:
+            model = await asyncio.wait_for(
+                self._gateway.complete_structured(
+                    operation=operation,
+                    system_prompt=system_prompt,
+                    user_payload=user_payload,
+                    schema_cls=schema_cls,
+                ),
+                timeout=timeout_seconds,
+            )
+            return model, None
+        except asyncio.TimeoutError:
+            return None, "timeout"
+        except BrainSchemaError:
+            return None, "schema_error"
+
+    async def _run_structured_output_gateway(
+        self,
+        *,
+        operation: str,
+        system_prompt: str,
+        user_payload: dict[str, Any],
+        schema_cls: type,
+        kind: str,
+        report: OutputGuardReport,
+    ) -> tuple[Any | None, str, bool]:
+        """Bounded structured-output gateway for one plan/goal generation.
+
+        - Trims the system prompt to a bounded length (deterministic trim).
+        - Runs each LLM call under a bounded timeout budget.
+        - Validates the candidate as non-empty JSON (empty content / invalid
+          JSON / truncated output / missing required fields) via
+          gateway_validate_candidate.
+        - Allows at most ONE bounded regeneration (compact-prompt retry), so
+          at most 2 LLM calls per generation — no infinite retries.
+        - Otherwise returns ``(None, reason_code, exhausted_on_timeout)`` so
+          the caller deterministically fails closed. Never raises for
+          output-quality issues.
+        """
+        cfg = get_structured_output_gateway_config()
+        prompt, _trimmed = trim_prompt_for_gateway(system_prompt, cfg.max_prompt_chars)
+        last_failure: str | None = None
+        last_verdict_code: str = GUARD_MALFORMED_JSON
+        retry_rule = ""
+        for attempt in range(2):  # bounded: initial call + at most one bounded regeneration
+            if attempt > 0:
+                report.retry_count += 1
+                report.degraded_retry_count += 1
+                retry_rule = _DEGRADED_TIMEOUT_RULE if last_failure == "timeout" else _DEGRADED_OUTPUT_RULE
+            candidate, failure = await self._gateway_bounded_call(
+                operation=operation,
+                system_prompt=prompt + retry_rule,
+                user_payload=user_payload,
+                schema_cls=schema_cls,
+                timeout_seconds=cfg.timeout_seconds,
+            )
+            if candidate is None:
+                last_failure = failure
+                continue
+            last_failure = None
+            verdict = gateway_validate_candidate(candidate, kind=kind)
+            if verdict.ok:
+                return candidate, verdict.reason_code, False
+            last_verdict_code = verdict.reason_code
+        if last_failure == "timeout":
+            return None, _TIMEOUT_REASON_CODE, True
+        if last_failure == "schema_error":
+            return None, GUARD_MALFORMED_JSON, False
+        return None, last_verdict_code, False
 
     async def assess(
         self,
@@ -578,13 +685,24 @@ class CognitionBrain(BrainInterface):
                 if not proposal.drive_type:
                     proposal = proposal.model_copy(update={"drive_type": context.decision.selected_drive})
                 return proposal.model_copy(update={"output_guard_report": report})
-            candidate, exhausted_on_timeout = await self._complete_with_degraded_retry(
-                operation="generate_goal",
-                system_prompt=system_prompt,
-                user_payload=payload,
-                schema_cls=GoalProposal,
-                report=report,
-            )
+            if self.structured_output_gateway_enabled:
+                candidate, gateway_reason_code, exhausted_on_timeout = await self._run_structured_output_gateway(
+                    operation="generate_goal",
+                    system_prompt=system_prompt,
+                    user_payload=payload,
+                    schema_cls=GoalProposal,
+                    kind="goal",
+                    report=report,
+                )
+            else:
+                gateway_reason_code = "LLM_SCHEMA_RETRY_EXHAUSTED"
+                candidate, exhausted_on_timeout = await self._complete_with_degraded_retry(
+                    operation="generate_goal",
+                    system_prompt=system_prompt,
+                    user_payload=payload,
+                    schema_cls=GoalProposal,
+                    report=report,
+                )
             candidate = self._apply_structured_output_preflight(
                 candidate, kind="goal", schema_cls=GoalProposal, report=report
             )
@@ -597,7 +715,7 @@ class CognitionBrain(BrainInterface):
                 else:
                     proposal = conservative_goal_proposal(
                         drive_type=str(context.decision.selected_drive or ""),
-                        reason_code="LLM_SCHEMA_RETRY_EXHAUSTED",
+                        reason_code=gateway_reason_code,
                     )
                     report.verdict = proposal.output_guard
             else:
@@ -768,13 +886,24 @@ class CognitionBrain(BrainInterface):
                 report.verdict = plan_obj.output_guard
                 report.consecutive_failures = fail_closed_hits
                 return plan_obj.model_copy(update={"output_guard_report": report})
-            candidate, exhausted_on_timeout = await self._complete_with_degraded_retry(
-                operation="plan",
-                system_prompt=system_prompt,
-                user_payload=payload,
-                schema_cls=ActionPlan,
-                report=report,
-            )
+            if self.structured_output_gateway_enabled:
+                candidate, gateway_reason_code, exhausted_on_timeout = await self._run_structured_output_gateway(
+                    operation="plan",
+                    system_prompt=system_prompt,
+                    user_payload=payload,
+                    schema_cls=ActionPlan,
+                    kind="plan",
+                    report=report,
+                )
+            else:
+                gateway_reason_code = "LLM_SCHEMA_RETRY_EXHAUSTED"
+                candidate, exhausted_on_timeout = await self._complete_with_degraded_retry(
+                    operation="plan",
+                    system_prompt=system_prompt,
+                    user_payload=payload,
+                    schema_cls=ActionPlan,
+                    report=report,
+                )
             candidate = self._apply_structured_output_preflight(
                 candidate, kind="plan", schema_cls=ActionPlan, report=report
             )
@@ -784,7 +913,7 @@ class CognitionBrain(BrainInterface):
                 else:
                     plan_obj = conservative_action_plan(
                         goal_title=goal_title,
-                        reason_code="LLM_SCHEMA_RETRY_EXHAUSTED",
+                        reason_code=gateway_reason_code,
                     )
                     report.verdict = plan_obj.output_guard
             else:

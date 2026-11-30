@@ -1112,3 +1112,106 @@ def structured_output_preflight(raw: str | None, *, kind: str = "plan") -> Struc
         return _preflight_fallback_result(
             kind_norm, text, [f"structured-output preflight internal error, minimal fallback used: {exc}"]
         )
+
+
+# ---------------------------------------------------------------------------
+# Structured-Output Gateway (V5.5.x; feature-flagged, default OFF)
+#
+# Bounded gateway for plan/goal generation LLM output:
+#   - Flag OFF (default): the original generation path stays completely
+#     unchanged (no prompt trimming, no gateway timeout budget, no gateway
+#     regeneration).
+#   - Flag ON: CognitionBrain trims the system prompt to a bounded length,
+#     wraps each LLM call in a bounded timeout budget, validates the
+#     candidate as non-empty JSON (empty content / invalid JSON / truncated
+#     output / missing required fields), allows at most ONE bounded
+#     regeneration (compact-prompt retry), and otherwise deterministically
+#     fails closed. No unbounded waits, no unbounded retries.
+# ---------------------------------------------------------------------------
+
+STRUCTURED_OUTPUT_GATEWAY_ENV = "AOC_STRUCTURED_OUTPUT_GATEWAY"
+STRUCTURED_OUTPUT_GATEWAY_VERSION = "v1"
+
+GATEWAY_PROMPT_TRIM_MARKER = "[STRUCTURED-OUTPUT GATEWAY] Prompt trimmed to bounded length."
+
+
+class StructuredOutputGatewayConfig(BaseModel):
+    """Tunable knobs for the bounded structured-output gateway (enabled=False disables it)."""
+
+    enabled: bool = False
+    # Upper bound for system-prompt length before deterministic trimming
+    max_prompt_chars: int = Field(default=12000, ge=16)
+    # Bounded wait per LLM call (seconds); after a timeout at most one bounded
+    # regeneration is allowed, then a deterministic timeout fallback
+    timeout_seconds: float = Field(default=90.0, ge=0.05)
+
+
+_structured_output_gateway_config = StructuredOutputGatewayConfig()
+
+
+def get_structured_output_gateway_config() -> StructuredOutputGatewayConfig:
+    return _structured_output_gateway_config
+
+
+def set_structured_output_gateway_config(config: StructuredOutputGatewayConfig) -> None:
+    """Replace the process-level structured-output gateway config (kernel switch / unit tests)."""
+    global _structured_output_gateway_config
+    _structured_output_gateway_config = config
+
+
+def reset_structured_output_gateway_config() -> None:
+    set_structured_output_gateway_config(StructuredOutputGatewayConfig())
+
+
+def is_structured_output_gateway_enabled() -> bool:
+    """Feature flag for the bounded structured-output gateway (default OFF).
+
+    Enabled when ``AOC_STRUCTURED_OUTPUT_GATEWAY`` is truthy (1/true/yes/on)
+    or when the process-level StructuredOutputGatewayConfig carries
+    ``enabled=True``. Default OFF keeps the original LLM call path completely
+    unchanged.
+    """
+    raw = os.environ.get(STRUCTURED_OUTPUT_GATEWAY_ENV, "").strip().lower()
+    if raw in _TRUTHY_FLAGS:
+        return True
+    return bool(_structured_output_gateway_config.enabled)
+
+
+def trim_prompt_for_gateway(prompt: str, max_chars: int | None = None) -> tuple[str, bool]:
+    """Deterministic prompt-length trimming for the structured-output gateway path.
+
+    Returns ``(prompt, trimmed)``. Prompts within the cap pass through
+    unchanged; longer prompts are cut at the last newline before the cap (or
+    at the cap itself when no newline is nearby) and tagged with a bounded
+    marker. Never raises.
+    """
+    text = str(prompt or "")
+    if max_chars is None:
+        max_chars = get_structured_output_gateway_config().max_prompt_chars
+    cap = max(16, int(max_chars))
+    if len(text) <= cap:
+        return text, False
+    cut = text[:cap]
+    newline_at = cut.rfind("\n")
+    if newline_at > cap // 2:
+        cut = cut[:newline_at]
+    return cut.rstrip() + "\n\n" + GATEWAY_PROMPT_TRIM_MARKER, True
+
+
+def gateway_validate_candidate(
+    candidate: Any | None,
+    *,
+    kind: str,
+    config: GoalPlanOutputGuardConfig | None = None,
+) -> OutputGuardVerdict:
+    """Deterministic non-empty JSON validation of one gateway candidate (model, dict, or text).
+
+    Enforces the goal/plan guard checks unconditionally (the gateway switch is
+    the gating control; the guard's own enabled flag cannot skip it). Never
+    raises; ``None`` candidates report GUARD_EMPTY.
+    """
+    if candidate is None:
+        return OutputGuardVerdict(ok=False, reason_code=GUARD_EMPTY, notes=["gateway candidate is None"])
+    raw = candidate if isinstance(candidate, str) else _dump_candidate(candidate)
+    cfg = (config or _goal_plan_guard_config).model_copy(update={"enabled": True})
+    return guard_candidate_output(raw, kind=_normalize_preflight_kind(kind), config=cfg)
