@@ -215,6 +215,44 @@ def _timeout_degraded_action_plan(goal_title: str, report: OutputGuardReport) ->
     )
 
 
+_AUX_TIMEOUT_REASON_CODE = "AUX_LLM_TIMEOUT_DEGRADED"
+
+
+def _degraded_assessment_result(reason_code: str) -> AssessmentResult:
+    """Deterministic minimal assessment after a bounded auxiliary-call timeout (never raises)."""
+    return AssessmentResult(
+        summary=f"（降级）评估超时：本轮使用最小保守评估（{reason_code}）",
+        anomalies=[],
+        knowledge_gaps=[],
+        capability_gaps=[],
+        recommended_focus="维持只读观察，等待下一周期重试",
+        confidence=0.3,
+    )
+
+
+def _degraded_meta_reflection_output(reason_code: str) -> MetaReflectionOutput:
+    """Deterministic no-change meta-reflection after a bounded auxiliary-call timeout (never raises)."""
+    return MetaReflectionOutput(
+        diagnosis_summary=f"（降级）元反思超时：本轮不提出任何变更（{reason_code}）",
+        root_causes=["bounded aux-call timeout budget exhausted for meta-reflection"],
+        playbook_revision=None,
+        skill_refactor_item=None,
+        l2_upgrade_proposal=None,
+        confidence=0.3,
+    )
+
+
+def _degraded_self_edit_review_decision(reason_code: str) -> SelfEditReviewDecision:
+    """Fail-closed degraded self-edit review: a timed-out review NEVER auto-approves (never raises)."""
+    return SelfEditReviewDecision(
+        approved=False,
+        risk_level="medium",
+        summary_zh=f"（降级）评审超时：默认不批准，待下一轮重试（{reason_code}）",
+        concerns=[f"self-edit review degraded after bounded timeout ({reason_code}); fail-closed, not auto-approved"],
+        restart_required=False,
+    )
+
+
 def _budget_capped_plan_timeout(plan_obj: ActionPlan, budget_remaining: Any) -> ActionPlan:
     """Deterministically cap a code-execution plan's timeout by the read-only remaining budget.
 
@@ -457,6 +495,40 @@ class CognitionBrain(BrainInterface):
         except BrainSchemaError:
             return None, "schema_error"
 
+    async def _bounded_aux_structured_call(
+        self,
+        *,
+        operation: str,
+        system_prompt: str,
+        user_payload: dict[str, Any],
+        schema_cls: type,
+        degraded_factory,
+    ):
+        """One auxiliary structured LLM call under a bounded timeout budget.
+
+        Bounds the whole call (adapter wait + internal schema retries) with
+        ``StructuredOutputGatewayConfig.aux_timeout_seconds``. On timeout
+        (asyncio.TimeoutError or BrainTimeoutError) returns the deterministic
+        degraded result for this operation with an explicit reason code —
+        graceful degradation, never a retry loop, never an unbounded wait.
+        Non-timeout errors propagate exactly as in the original path.
+        """
+        timeout = float(get_structured_output_gateway_config().aux_timeout_seconds)
+        try:
+            return await asyncio.wait_for(
+                self._gateway.complete_structured(
+                    operation=operation,
+                    system_prompt=system_prompt,
+                    user_payload=user_payload,
+                    schema_cls=schema_cls,
+                ),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            return degraded_factory(_AUX_TIMEOUT_REASON_CODE)
+        except BrainTimeoutError:
+            return degraded_factory(_AUX_TIMEOUT_REASON_CODE)
+
     def _stabilize_gateway_candidate(
         self,
         candidate: Any,
@@ -584,11 +656,12 @@ class CognitionBrain(BrainInterface):
             "drives": compact_drives([d.model_dump(mode="json") for d in drives]),
             "recent_memories": compact_memories(memories, max_items=6, max_summary_chars=220),
         }
-        return await self._gateway.complete_structured(
+        return await self._bounded_aux_structured_call(
             operation="assess",
             system_prompt=system_prompt,
             user_payload=payload,
             schema_cls=AssessmentResult,
+            degraded_factory=_degraded_assessment_result,
         )
 
     async def generate_goal(self, context: CognitiveContext) -> GoalProposal:
@@ -1442,11 +1515,12 @@ class CognitionBrain(BrainInterface):
         if context.self_edit_auto_approve_enabled:
             payload["self_edit_auto_approve_enabled"] = True
             payload["self_edit_policy_mode"] = context.self_edit_policy_mode
-        return await self._gateway.complete_structured(
+        return await self._bounded_aux_structured_call(
             operation="meta_reflection",
             system_prompt=system_prompt,
             user_payload=payload,
             schema_cls=MetaReflectionOutput,
+            degraded_factory=_degraded_meta_reflection_output,
         )
 
     async def review_self_edit(self, context: SelfEditReviewContext) -> SelfEditReviewDecision:
@@ -1469,9 +1543,10 @@ class CognitionBrain(BrainInterface):
             "pytest_summary": context.pytest_summary[:240],
             "unified_diff": context.unified_diff[:5000],
         }
-        return await self._gateway.complete_structured(
+        return await self._bounded_aux_structured_call(
             operation="self_edit_review",
             system_prompt=system_prompt,
             user_payload=payload,
             schema_cls=SelfEditReviewDecision,
+            degraded_factory=_degraded_self_edit_review_decision,
         )

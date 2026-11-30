@@ -445,6 +445,102 @@ def detect_json_truncation(text: str) -> bool:
     return last_sig in (",", ":")
 
 
+class CodeStructureCheckResult(BaseModel):
+    """Deterministic closure pre-check outcome for one JSON/code text."""
+
+    closed: bool
+    fence_delimiters: int = 0
+    unclosed_fence: bool = False
+    bracket_depth: int = 0
+    stray_close: bool = False
+    notes: list[str] = Field(default_factory=list)
+
+
+def check_code_structure_closure(text: str | None) -> CodeStructureCheckResult:
+    """Deterministic pre-check that JSON/code content is structurally closed.
+
+    Zero LLM, zero network, never raises. Two complementary checks:
+      - markdown code fences: an odd number of ```` ``` ````/``~~~`` delimiter
+        lines means an opened code block was never closed;
+      - bracket/brace/parenthesis balance: a stateful scan that skips string
+        literals (with backslash escapes), ``#`` line comments and ``/* */``
+        block comments. A closer on an empty stack (stray close) or a positive
+        residual depth (unclosed container) marks the structure unclosed.
+    """
+    raw = "" if text is None else str(text)
+    fence_count = 0
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence_count += 1
+    unclosed_fence = fence_count % 2 == 1
+
+    stack: list[str] = []
+    stray_close = False
+    in_string: str | None = None
+    escape = False
+    in_line_comment = False
+    in_block_comment = False
+    prev = ""
+    for ch in raw:
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            prev = ch
+            continue
+        if in_block_comment:
+            if prev == "*" and ch == "/":
+                in_block_comment = False
+            prev = ch
+            continue
+        if in_string is not None:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == in_string:
+                in_string = None
+            prev = ch
+            continue
+        if ch == "#":
+            in_line_comment = True
+            prev = ch
+            continue
+        if ch in ("'", '"'):
+            in_string = ch
+            prev = ch
+            continue
+        if prev == "/" and ch == "*":
+            in_block_comment = True
+            prev = ch
+            continue
+        if ch in "{[(":
+            stack.append(ch)
+        elif ch in "}])":
+            if stack:
+                stack.pop()
+            else:
+                stray_close = True
+        prev = ch
+
+    depth = len(stack)
+    notes: list[str] = []
+    if unclosed_fence:
+        notes.append(f"unclosed markdown code fence ({fence_count} delimiter lines)")
+    if stray_close:
+        notes.append("stray closing bracket/paren/brace outside any opened container")
+    if depth > 0:
+        notes.append(f"{depth} container(s) opened but never closed")
+    return CodeStructureCheckResult(
+        closed=not (unclosed_fence or stray_close or depth > 0),
+        fence_delimiters=fence_count,
+        unclosed_fence=unclosed_fence,
+        bracket_depth=depth,
+        stray_close=stray_close,
+        notes=notes,
+    )
+
+
 def extract_candidate_json(raw: str) -> str | None:
     """Best-effort extraction of a JSON object candidate from raw LLM text.
 
@@ -1071,6 +1167,39 @@ def structured_output_preflight(raw: str | None, *, kind: str = "plan") -> Struc
         stripped = text.strip()
         if not stripped:
             return _preflight_fallback_result(kind_norm, text, ["raw LLM output is empty or whitespace-only"])
+        guard_cfg = get_goal_plan_guard_config()
+        limit = guard_cfg.max_goal_chars if kind_norm == "goal" else guard_cfg.max_plan_chars
+        if len(text) > limit:
+            recovered = None
+            for candidate in (_trim_to_last_balanced(text), repair_candidate_json(text)):
+                if candidate is None or len(candidate) > limit:
+                    continue
+                try:
+                    data = json.loads(candidate)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                if isinstance(data, dict) and _preflight_has_content(data, kind_norm):
+                    recovered = candidate
+                    break
+            if recovered is not None:
+                data = json.loads(recovered)
+                return StructuredOutputPreflightResult(
+                    enabled=True,
+                    status=PREFLIGHT_REPAIRED,
+                    json_text=json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                    raw_chars=len(text),
+                    notes=[
+                        f"over-length output ({len(text)} > {limit} chars) truncated to a balanced closed "
+                        "structure within the cap"
+                    ],
+                )
+            closure = check_code_structure_closure(text)
+            extra = f"; {closure.notes[0]}" if (not closure.closed and closure.notes) else ""
+            return _preflight_fallback_result(
+                kind_norm,
+                text,
+                [f"output length {len(text)} exceeds max {limit} chars (fail-closed, no closed structure within the cap){extra}"],
+            )
         try:
             data = json.loads(_strip_code_fences(text))
         except (json.JSONDecodeError, ValueError):
@@ -1107,7 +1236,11 @@ def structured_output_preflight(raw: str | None, *, kind: str = "plan") -> Struc
             )
         if any_repaired:
             return _preflight_fallback_result(kind_norm, text, ["repaired JSON lacks required content fields"])
-        return _preflight_fallback_result(kind_norm, text, ["truncated or malformed JSON beyond safe repair"])
+        closure = check_code_structure_closure(text)
+        note = "truncated or malformed JSON beyond safe repair"
+        if not closure.closed and closure.notes:
+            note += f" [unclosed structure: {closure.notes[0]}]"
+        return _preflight_fallback_result(kind_norm, text, [note])
     except Exception as exc:  # pragma: no cover - defensive net: preflight must never raise
         return _preflight_fallback_result(
             kind_norm, text, [f"structured-output preflight internal error, minimal fallback used: {exc}"]
@@ -1169,6 +1302,14 @@ def stabilize_model_content(raw: str | None, *, kind: str = "plan") -> ModelCont
             return ModelContentStabilization(
                 status=STAB_EMPTY, raw_chars=len(text), notes=["model content is empty or whitespace-only"]
             )
+        guard_cfg = get_goal_plan_guard_config()
+        limit = guard_cfg.max_goal_chars if kind_norm == "goal" else guard_cfg.max_plan_chars
+        if len(text) > limit:
+            return ModelContentStabilization(
+                status=STAB_UNRECOVERABLE,
+                raw_chars=len(text),
+                notes=[f"model content length {len(text)} exceeds max {limit} chars (fail-closed, bounded length cap)"],
+            )
         try:
             data = json.loads(_strip_code_fences(text))
         except (json.JSONDecodeError, ValueError):
@@ -1197,10 +1338,12 @@ def stabilize_model_content(raw: str | None, *, kind: str = "plan") -> ModelCont
                     raw_chars=len(text),
                     notes=["bounded deterministic repair closed the truncated structure"],
                 )
+        closure = check_code_structure_closure(text)
+        note = "unclosed/unbalanced/truncated structure beyond safe bounded repair"
+        if not closure.closed and closure.notes:
+            note += f" [{closure.notes[0]}]"
         return ModelContentStabilization(
-            status=STAB_UNRECOVERABLE,
-            raw_chars=len(text),
-            notes=["unclosed/unbalanced/truncated structure beyond safe bounded repair"],
+            status=STAB_UNRECOVERABLE, raw_chars=len(text), notes=[note]
         )
     except Exception as exc:  # pragma: no cover - defensive net: stabilization must never raise
         return ModelContentStabilization(
@@ -1238,6 +1381,10 @@ class StructuredOutputGatewayConfig(BaseModel):
     # Bounded wait per LLM call (seconds); after a timeout at most one bounded
     # regeneration is allowed, then a deterministic timeout fallback
     timeout_seconds: float = Field(default=90.0, ge=0.05)
+    # Bounded wait for auxiliary structured LLM calls (assess / meta-reflection /
+    # self-edit review); a timeout degrades to a deterministic fallback result
+    # with an explicit reason (no retry loop, no unbounded wait)
+    aux_timeout_seconds: float = Field(default=90.0, ge=0.05)
 
 
 _structured_output_gateway_config = StructuredOutputGatewayConfig()

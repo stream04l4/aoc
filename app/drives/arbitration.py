@@ -354,6 +354,9 @@ class TimeoutRerouteDecision(BaseModel):
     reroute_cap: int = 0
     # budget-derived code-execution timeout cap applied to this decision (0 = no budget cap)
     budget_timeout_seconds: int = 0
+    # ready-to-record degraded execution result payload when the bounded
+    # execution timeout budget is exhausted (None otherwise)
+    degraded_result: dict[str, Any] | None = None
 
 
 def _clamp_reroute_timeout(value: float | int, cfg: TimeoutRerouteConfig) -> int:
@@ -464,6 +467,26 @@ def _chunked(units: list[str], parts: int) -> list[list[str]]:
     return [chunk for chunk in chunks if chunk]
 
 
+def _is_execution_timed_out(execution: Mapping[str, Any] | None, plan: Mapping[str, Any] | None = None) -> bool:
+    """Deterministic timeout detection for one finished execution row (never raises).
+
+    True when the row is explicitly flagged, status is TIMEOUT, the error text
+    mentions a timeout, or elapsed time reached the configured timeout window.
+    """
+    execution = dict(execution or {})
+    plan = dict(plan or {})
+    timeout_seconds = int(execution.get("timeout_seconds") or plan.get("timeout_seconds") or 0)
+    elapsed_seconds = float(execution.get("elapsed_seconds") or 0)
+    status = str(execution.get("status") or "").strip().upper()
+    error = str(execution.get("error") or "").lower()
+    return (
+        bool(execution.get("timed_out"))
+        or status == "TIMEOUT"
+        or "timed out" in error
+        or (timeout_seconds > 0 and elapsed_seconds >= timeout_seconds)
+    )
+
+
 def compute_timeout_reroute(
     execution: Mapping[str, Any] | None,
     plan: Mapping[str, Any] | None = None,
@@ -505,14 +528,7 @@ def compute_timeout_reroute(
 
     timeout_seconds = int(execution.get("timeout_seconds") or plan.get("timeout_seconds") or 0)
     elapsed_seconds = float(execution.get("elapsed_seconds") or 0)
-    status = str(execution.get("status") or "").strip().upper()
-    error = str(execution.get("error") or "").lower()
-    timed_out = (
-        bool(execution.get("timed_out"))
-        or status == "TIMEOUT"
-        or "timed out" in error
-        or (timeout_seconds > 0 and elapsed_seconds >= timeout_seconds)
-    )
+    timed_out = _is_execution_timed_out(execution, plan)
     base = TimeoutRerouteDecision(
         original_execution_mode=mode or "codex",
         original_assigned_agent=agent,
@@ -658,6 +674,165 @@ def compute_timeout_reroute(
     )
 
 
+# ---------------------------------------------------------------------------
+# Bounded execution timeout budget (additive, deterministic; zero LLM, zero network).
+#
+# Time-based complement to the count-based reroute cap: every timed-out
+# code-execution attempt consumes its timeout window from the task's finite
+# budget (total seconds AND attempt count). Once either bound is exhausted,
+# further timeouts yield a deterministic degraded execution result (explicit
+# reason, retryable=False) instead of another reroute — no infinite retry
+# loops. Reversible: ExecutionTimeoutBudgetConfig(enabled=False) restores the
+# pre-budget behavior.
+# ---------------------------------------------------------------------------
+
+TIMEOUT_BUDGET_EXHAUSTED = "TIMEOUT_BUDGET_EXHAUSTED"
+TIMEOUT_BUDGET_OK = "TIMEOUT_BUDGET_OK"
+DEGRADED_EXECUTION_STATUS = "degraded_timeout"
+
+
+class ExecutionTimeoutBudgetConfig(BaseModel):
+    """Tunable knobs for the bounded per-task execution timeout budget."""
+
+    enabled: bool = True
+    # total timeout window (seconds) a task may accumulate over its lifetime
+    max_total_timeout_seconds: int = Field(default=3600, ge=60)
+    # max number of timed-out attempts before the budget fails closed
+    max_timeout_attempts: int = Field(default=5, ge=1, le=20)
+
+
+_execution_timeout_budget_config = ExecutionTimeoutBudgetConfig()
+
+
+def get_execution_timeout_budget_config() -> ExecutionTimeoutBudgetConfig:
+    return _execution_timeout_budget_config
+
+
+def set_execution_timeout_budget_config(config: ExecutionTimeoutBudgetConfig) -> None:
+    """Replace the process-level execution timeout budget config (kernel switch / unit tests)."""
+    global _execution_timeout_budget_config
+    _execution_timeout_budget_config = config
+
+
+def reset_execution_timeout_budget_config() -> None:
+    set_execution_timeout_budget_config(ExecutionTimeoutBudgetConfig())
+
+
+class TimeoutBudgetOutcome(BaseModel):
+    """Outcome of one timeout-budget consumption for a task key."""
+
+    allowed: bool
+    reason_code: str = ""
+    accumulated_timeout_seconds: float = 0.0
+    remaining_timeout_seconds: float = 0.0
+    timeout_attempts: int = 0
+    remaining_attempts: int = 0
+    notes: list[str] = Field(default_factory=list)
+
+
+class ExecutionTimeoutBudget:
+    """Bounded per-task timeout budget ledger for the execution path.
+
+    ``consume(key, timeout_seconds)`` records one timed-out attempt (its
+    timeout window) and reports whether the task may receive further bounded
+    reroutes. Once ``max_total_timeout_seconds`` or ``max_timeout_attempts``
+    is reached the budget fails closed (allowed=False,
+    reason_code=TIMEOUT_BUDGET_EXHAUSTED) — callers must then return a
+    degraded result (``degraded_timeout_execution_result``) instead of
+    retrying again. Never raises.
+    """
+
+    def __init__(self, config: ExecutionTimeoutBudgetConfig | None = None) -> None:
+        self.config = config or get_execution_timeout_budget_config()
+        self._ledger: dict[str, dict[str, float]] = {}
+
+    def consume(self, key: str | None, timeout_seconds: float | int = 0) -> TimeoutBudgetOutcome:
+        if not key or not self.config.enabled:
+            return TimeoutBudgetOutcome(
+                allowed=True, reason_code=TIMEOUT_BUDGET_OK, notes=["timeout budget not applied (stateless or disabled)"]
+            )
+        window = max(0.0, float(timeout_seconds or 0))
+        state = self._ledger.setdefault(key, {"seconds": 0.0, "attempts": 0})
+        state["seconds"] += window
+        state["attempts"] += 1
+        cfg = self.config
+        accumulated = float(state["seconds"])
+        attempts = int(state["attempts"])
+        remaining_seconds = max(0.0, float(cfg.max_total_timeout_seconds) - accumulated)
+        remaining_attempts = max(0, int(cfg.max_timeout_attempts) - attempts)
+        if accumulated >= float(cfg.max_total_timeout_seconds) or attempts >= int(cfg.max_timeout_attempts):
+            bounds: list[str] = []
+            if accumulated >= float(cfg.max_total_timeout_seconds):
+                bounds.append(
+                    f"accumulated timeout {int(accumulated)}s >= max_total_timeout_seconds {cfg.max_total_timeout_seconds}s"
+                )
+            if attempts >= int(cfg.max_timeout_attempts):
+                bounds.append(f"timeout attempts {attempts} >= max_timeout_attempts {cfg.max_timeout_attempts}")
+            return TimeoutBudgetOutcome(
+                allowed=False,
+                reason_code=TIMEOUT_BUDGET_EXHAUSTED,
+                accumulated_timeout_seconds=accumulated,
+                remaining_timeout_seconds=remaining_seconds,
+                timeout_attempts=attempts,
+                remaining_attempts=remaining_attempts,
+                notes=["bounded execution timeout budget exhausted: " + "; ".join(bounds) + " — degrade instead of retrying again"],
+            )
+        return TimeoutBudgetOutcome(
+            allowed=True,
+            reason_code=TIMEOUT_BUDGET_OK,
+            accumulated_timeout_seconds=accumulated,
+            remaining_timeout_seconds=remaining_seconds,
+            timeout_attempts=attempts,
+            remaining_attempts=remaining_attempts,
+        )
+
+    def snapshot(self, key: str | None) -> TimeoutBudgetOutcome:
+        """Read-only view of one task's timeout budget (no consumption)."""
+        if not key or not self.config.enabled:
+            return TimeoutBudgetOutcome(allowed=True, reason_code=TIMEOUT_BUDGET_OK)
+        state = self._ledger.get(key, {"seconds": 0.0, "attempts": 0})
+        return TimeoutBudgetOutcome(
+            allowed=True,
+            reason_code=TIMEOUT_BUDGET_OK,
+            accumulated_timeout_seconds=float(state["seconds"]),
+            remaining_timeout_seconds=max(0.0, float(self.config.max_total_timeout_seconds) - float(state["seconds"])),
+            timeout_attempts=int(state["attempts"]),
+            remaining_attempts=max(0, int(self.config.max_timeout_attempts) - int(state["attempts"])),
+        )
+
+    def reset(self, key: str | None = None) -> None:
+        """Restore the timeout budget for one task key (or all keys when key=None)."""
+        if key is None:
+            self._ledger.clear()
+        else:
+            self._ledger.pop(key, None)
+
+
+def degraded_timeout_execution_result(
+    reason_code: str,
+    *,
+    task_key: str = "",
+    accumulated_timeout_seconds: float = 0.0,
+    notes: list[str] | None = None,
+) -> dict[str, Any]:
+    """Deterministic degraded execution result for an exhausted bounded timeout budget.
+
+    ``status='degraded_timeout'`` + ``retryable=False`` + explicit
+    ``degrade_reason``: the execution path records WHY it stopped and never
+    re-enters a retry loop. Never raises.
+    """
+    return {
+        "status": DEGRADED_EXECUTION_STATUS,
+        "timed_out": True,
+        "retryable": False,
+        "reason_code": str(reason_code or ""),
+        "task_key": str(task_key or ""),
+        "accumulated_timeout_seconds": float(accumulated_timeout_seconds or 0.0),
+        "degrade_reason": f"bounded timeout budget exhausted ({reason_code}); returning degraded result instead of retrying",
+        "notes": [str(n) for n in (notes or [])],
+    }
+
+
 class TimeoutRerouter:
     """Configured rerouter instance with a bounded per-task reroute ledger.
 
@@ -668,10 +843,23 @@ class TimeoutRerouter:
     ``reason_code=TIMEOUT_REROUTE_RETRY_EXHAUSTED`` — explicit, bounded, and
     never unbounded. Call ``reset(key)`` when a task completes/cancels so the
     budget is restored; decisions without a ``key`` remain stateless.
+
+    In addition, a bounded *time-based* execution timeout budget
+    (``ExecutionTimeoutBudget``, per-instance ledger, config
+    ``ExecutionTimeoutBudgetConfig``) tracks the accumulated timeout window
+    per task key; once exhausted, further timeouts yield ``mode="none"`` with
+    ``reason_code=TIMEOUT_BUDGET_EXHAUSTED`` and a ready-to-record degraded
+    execution result (``decision.degraded_result``) — explicit, bounded, and
+    never unbounded.
     """
 
-    def __init__(self, config: TimeoutRerouteConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: TimeoutRerouteConfig | None = None,
+        timeout_budget: ExecutionTimeoutBudget | None = None,
+    ) -> None:
         self.config = config or get_timeout_reroute_config()
+        self.timeout_budget = timeout_budget if timeout_budget is not None else ExecutionTimeoutBudget()
         self._reroute_counts: dict[str, int] = {}
 
     def decide(
@@ -689,8 +877,34 @@ class TimeoutRerouter:
             prior_reroutes=prior,
             task_budget=task_budget,
         )
+        # Bounded time-based timeout budget: every timed-out attempt consumes
+        # its timeout window from the task's finite budget; once exhausted the
+        # decision is mode="none" + TIMEOUT_BUDGET_EXHAUSTED with a ready-to-
+        # record degraded execution result (degrade, never retry again).
+        budget_exhausted = False
+        if key and self.timeout_budget.config.enabled and _is_execution_timed_out(execution, plan):
+            execution = dict(execution or {})
+            plan = dict(plan or {})
+            window = int(execution.get("timeout_seconds") or plan.get("timeout_seconds") or 0)
+            outcome = self.timeout_budget.consume(key, window)
+            budget_exhausted = not outcome.allowed
         if key and decision.reroute:
             self._reroute_counts[key] = prior + 1
+        if budget_exhausted:
+            decision = decision.model_copy(
+                update={
+                    "reroute": False,
+                    "mode": REROUTE_MODE_NONE,
+                    "reason_code": TIMEOUT_BUDGET_EXHAUSTED,
+                    "degraded_result": degraded_timeout_execution_result(
+                        TIMEOUT_BUDGET_EXHAUSTED,
+                        task_key=key,
+                        accumulated_timeout_seconds=outcome.accumulated_timeout_seconds,
+                        notes=outcome.notes,
+                    ),
+                    "notes": list(outcome.notes),
+                }
+            )
         return decision
 
     def reroute_count(self, key: str) -> int:
