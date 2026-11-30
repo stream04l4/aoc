@@ -7,6 +7,9 @@ or agent execution handles.
 
 from __future__ import annotations
 
+import json
+import os
+import re
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -765,3 +768,241 @@ class BrainInterface(ABC):
             risk_level="low",
             summary_zh=context.title or "通过确定性校验与测试",
         )
+
+
+# ---------------------------------------------------------------------------
+# V5.6 M1: Feature-flagged LLM output format guard for goal/plan generation.
+#
+# CognitionBrain enforces this guard on goal/plan generation when
+# ``LLMFormatGuardConfig.enabled`` is True or ``AOC_LLM_FORMAT_GUARD`` is
+# truthy. Default OFF: the original parsing path stays completely unchanged.
+#
+# When enabled the guard applies a fixed format contract to the prompt
+# (single closed JSON object, no markdown fences / prose, hard character
+# cap), detects empty or whitespace-only output (stable diagnostic failure,
+# no retry), detects overlong / unclosed-JSON / unclosed-Markdown / malformed
+# output (at most ONE bounded retry after shortening background context), and
+# converts every failure into a stable diagnostic state instead of an
+# unhandled exception.
+# ---------------------------------------------------------------------------
+
+LLM_FORMAT_GUARD_ENV = "AOC_LLM_FORMAT_GUARD"
+_LLM_FORMAT_GUARD_TRUTHY = {"1", "true", "yes", "on"}
+
+FORMAT_GUARD_OK = "FORMAT_GUARD_OK"
+FORMAT_GUARD_RETRY_OK = "FORMAT_GUARD_RETRY_OK"
+FORMAT_GUARD_EMPTY = "FORMAT_GUARD_EMPTY"
+FORMAT_GUARD_UNCLOSED = "FORMAT_GUARD_UNCLOSED"
+FORMAT_GUARD_OVER_LENGTH = "FORMAT_GUARD_OVER_LENGTH"
+FORMAT_GUARD_PARSE_ERROR = "FORMAT_GUARD_PARSE_ERROR"
+FORMAT_GUARD_RETRY_EXHAUSTED = "FORMAT_GUARD_RETRY_EXHAUSTED"
+
+# Verdict codes marking one format-guarded generation as FAILED (used by the
+# bounded per-operation failure counter in CognitionBrain).
+FORMAT_GUARD_FAILURE_VERDICTS = frozenset({
+    FORMAT_GUARD_EMPTY,
+    FORMAT_GUARD_UNCLOSED,
+    FORMAT_GUARD_OVER_LENGTH,
+    FORMAT_GUARD_PARSE_ERROR,
+    FORMAT_GUARD_RETRY_EXHAUSTED,
+})
+
+
+class LLMFormatGuardConfig(BaseModel):
+    """Tunable knobs for the LLM output format guard (enabled=False = original path)."""
+
+    enabled: bool = False
+    max_goal_chars: int = MAX_GOAL_OUTPUT_CHARS
+    max_plan_chars: int = MAX_PLAN_OUTPUT_CHARS
+    # Bounded retry budget for parse failures (overlong / unclosed / malformed).
+    # Hard-capped at 1 (empty output never retries); 0 disables the retry.
+    max_retries: int = Field(default=1, ge=0, le=1)
+    goal_required_fields: tuple[str, ...] = DEFAULT_GOAL_REQUIRED_FIELDS
+    plan_required_fields: tuple[str, ...] = DEFAULT_PLAN_REQUIRED_FIELDS
+
+
+class FormatGuardResult(BaseModel):
+    """Stable diagnostic state for one format-guarded generation (never raises)."""
+
+    verdict: str = ""
+    ok: bool = False
+    raw_chars: int = 0
+    limit: int = 0
+    reason: str = ""
+    retried: bool = False
+    attempts: int = 1
+
+
+_llm_format_guard_config = LLMFormatGuardConfig()
+
+
+def get_llm_format_guard_config() -> LLMFormatGuardConfig:
+    return _llm_format_guard_config
+
+
+def set_llm_format_guard_config(config: LLMFormatGuardConfig) -> None:
+    """Replace the process-level format-guard config (kernel switch / unit tests)."""
+    global _llm_format_guard_config
+    _llm_format_guard_config = config
+
+
+def reset_llm_format_guard_config() -> None:
+    set_llm_format_guard_config(LLMFormatGuardConfig())
+
+
+def is_llm_format_guard_enabled() -> bool:
+    """Feature flag for the LLM output format guard (default OFF).
+
+    An explicit ``AOC_LLM_FORMAT_GUARD`` env var wins over the config value;
+    without the env var the process-level ``LLMFormatGuardConfig.enabled``
+    decides. Default OFF keeps the original parsing path completely unchanged.
+    """
+    raw = os.environ.get(LLM_FORMAT_GUARD_ENV, "").strip().lower()
+    if raw:
+        return raw in _LLM_FORMAT_GUARD_TRUTHY
+    return get_llm_format_guard_config().enabled
+
+
+def build_format_guard_rule(limit: int) -> str:
+    """Fixed format contract appended to the system prompt when the guard is ON."""
+    return (
+        f"\n\nOUTPUT FORMAT GUARD (strict, enforced): respond with EXACTLY ONE closed JSON object "
+        f"matching the JSON schema. NO markdown code fences, NO prose before or after the JSON, "
+        f"NO trailing commas. The complete response MUST stay under {limit} characters; "
+        "prefer short, direct field values."
+    )
+
+
+def build_format_guard_retry_rule(verdict: str, limit: int) -> str:
+    """Retry rule appended after a failed format check (background was shortened)."""
+    return (
+        f"\n\nOUTPUT FORMAT GUARD RETRY (previous response failed with {verdict}): the background "
+        f"context has been shortened. Respond with EXACTLY ONE shorter, closed JSON object matching "
+        f"the JSON schema, under {limit} characters, with no markdown fences and no surrounding text."
+    )
+
+
+def detect_unclosed_markdown(text: str) -> bool:
+    """Deterministic unclosed-markdown heuristic (never raises).
+
+    True when line-leading code fences (```) are unbalanced or the number of
+    inline single-backtick code runs is odd (unterminated inline code).
+    """
+    if not text:
+        return False
+    fence_lines = sum(1 for line in text.splitlines() if line.lstrip().startswith("```"))
+    if fence_lines % 2 == 1:
+        return True
+    inline_runs = re.findall(r"(?<!`)`+(?!`)", text)
+    if sum(1 for run in inline_runs if run == "`") % 2 == 1:
+        return True
+    return False
+
+
+def detect_unclosed_json(text: str) -> bool:
+    """Deterministic unclosed-JSON heuristic: string-aware bracket balance scan (never raises)."""
+    if not text:
+        return False
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth < 0:
+                return True
+    return in_string or depth != 0
+
+
+def _strip_format_guard_fences(text: str) -> str:
+    """Strip one balanced surrounding markdown code fence (never raises)."""
+    stripped = (text or "").strip()
+    match = re.match(r"^```[a-zA-Z0-9_-]*[ \t]*\r?\n(.*?)\r?\n?```$", stripped, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    return stripped
+
+
+def check_format_guard_output(
+    raw_text: str | None,
+    *,
+    limit: int,
+    required_fields: tuple[str, ...] = (),
+) -> FormatGuardResult:
+    """Deterministic format-guard check over one raw LLM output (never raises).
+
+    Verdict precedence: empty -> over_length -> unclosed (markdown/JSON) ->
+    parse error (unparseable JSON, non-object top level, missing required
+    format fields) -> ok.
+    """
+    text = "" if raw_text is None else str(raw_text)
+    result = FormatGuardResult(raw_chars=len(text), limit=max(0, int(limit)))
+    stripped = text.strip()
+    if not stripped:
+        result.verdict = FORMAT_GUARD_EMPTY
+        result.reason = "empty or whitespace-only output"
+        return result
+    if result.limit > 0 and len(text) > result.limit:
+        result.verdict = FORMAT_GUARD_OVER_LENGTH
+        result.reason = f"output length {len(text)} exceeds hard cap {result.limit}"
+        return result
+    if detect_unclosed_markdown(stripped):
+        result.verdict = FORMAT_GUARD_UNCLOSED
+        result.reason = "unclosed markdown (unbalanced code fence or inline code)"
+        return result
+    candidate_json = _strip_format_guard_fences(stripped)
+    try:
+        data = json.loads(candidate_json)
+    except (json.JSONDecodeError, ValueError):
+        if detect_unclosed_json(candidate_json):
+            result.verdict = FORMAT_GUARD_UNCLOSED
+            result.reason = "unclosed JSON structure (truncated or unbalanced)"
+        else:
+            result.verdict = FORMAT_GUARD_PARSE_ERROR
+            result.reason = "output is not a parseable JSON object"
+        return result
+    if not isinstance(data, dict):
+        result.verdict = FORMAT_GUARD_PARSE_ERROR
+        result.reason = "top-level JSON is not an object"
+        return result
+    missing = [field for field in required_fields if not str(data.get(field) or "").strip()]
+    if missing:
+        result.verdict = FORMAT_GUARD_PARSE_ERROR
+        result.reason = f"missing required format fields: {', '.join(missing)}"
+        return result
+    result.verdict = FORMAT_GUARD_OK
+    result.ok = True
+    result.reason = "closed length-bounded JSON object with required fields"
+    return result
+
+
+def classify_format_guard_error(exc: BaseException) -> FormatGuardResult:
+    """Map one structured-call exception to a stable format-guard diagnostic (never raises)."""
+    result = FormatGuardResult()
+    message = str(exc or "")
+    lowered = message.lower()
+    if "timed out" in lowered or "timeout" in lowered:
+        result.verdict = FORMAT_GUARD_PARSE_ERROR
+        result.reason = f"structured call timed out: {message[:200]}"
+    elif not lowered or "expecting value: line 1 column 1" in lowered or "empty" in lowered:
+        result.verdict = FORMAT_GUARD_EMPTY
+        result.reason = "gateway reported empty model output"
+    elif "unterminated" in lowered or "eof" in lowered or "expecting" in lowered:
+        result.verdict = FORMAT_GUARD_UNCLOSED
+        result.reason = "gateway reported truncated or unclosed JSON"
+    else:
+        result.verdict = FORMAT_GUARD_PARSE_ERROR
+        result.reason = f"structured call failed: {message[:200]}"
+    return result

@@ -22,6 +22,7 @@ from app.cognition.context_compactor import (
     compact_observation_dict,
     compact_playbooks,
     rank_and_compact_skills,
+    shorten_context_for_retry,
 )
 from app.cognition.gateway import LLMGateway, LLMGatewayInterface
 from app.cognition.interfaces import (
@@ -44,6 +45,17 @@ from app.cognition.interfaces import (
     SelfEditReviewDecision,
     SocialContext,
     SocialTurnDecision,
+    FORMAT_GUARD_EMPTY,
+    FORMAT_GUARD_FAILURE_VERDICTS,
+    FORMAT_GUARD_RETRY_EXHAUSTED,
+    FORMAT_GUARD_RETRY_OK,
+    FormatGuardResult,
+    build_format_guard_retry_rule,
+    build_format_guard_rule,
+    check_format_guard_output,
+    classify_format_guard_error,
+    get_llm_format_guard_config,
+    is_llm_format_guard_enabled,
 )
 from app.cognition.interfaces import (
     SYNTH_GUARD_DEGRADED,
@@ -290,6 +302,57 @@ def _budget_capped_plan_timeout(plan_obj: ActionPlan, budget_remaining: Any) -> 
     return plan_obj
 
 
+def _format_guard_degraded_goal_proposal(
+    drive_type: str, result: FormatGuardResult, report: OutputGuardReport
+) -> GoalProposal:
+    """Stable no-op goal after the format guard rejected every candidate (never raises).
+
+    Converts a failed format-guarded generation into a deterministic diagnostic
+    fallback state instead of an unhandled exception (V5.6 M1).
+    """
+    report.verdict = result.verdict
+    return GoalProposal(
+        should_act=False,
+        title="（降级）格式守卫：本轮跳过",
+        description=(
+            f"LLM 目标输出未通过格式守卫（{result.verdict}: {result.reason}）；"
+            "本轮不采取新行动，等待下一周期重试。"
+        ),
+        drive_type=str(drive_type or "").strip() or "curiosity",
+        success_criteria=["本轮无外部动作（格式守卫降级保护）"],
+        expected_outcome={
+            "bounded": True,
+            "read_only": True,
+            "guard_fallback": True,
+            "degrade_reason": result.verdict,
+            "raw_chars": result.raw_chars,
+            "limit": result.limit,
+            "retried": result.retried,
+        },
+        rationale=f"goal-generation format guard degraded ({result.verdict})",
+        output_guard=result.verdict,
+    )
+
+
+def _format_guard_degraded_action_plan(
+    goal_title: str, result: FormatGuardResult, report: OutputGuardReport
+) -> ActionPlan:
+    """Stable no-op plan after the format guard rejected every candidate (never raises)."""
+    report.verdict = result.verdict
+    return ActionPlan(
+        should_execute=False,
+        goal_title=str(goal_title or "").strip()[:64] or "（降级）格式守卫计划",
+        objective=f"本轮不执行：LLM 计划输出未通过格式守卫（{result.verdict}，降级保护，非硬失败）。",
+        execution_mode="brain_research",
+        assigned_agent="brain_research",
+        timeout_seconds=120,
+        permission_level=PermissionLevel.L0.value,
+        success_criteria=["本轮无外部执行（格式守卫降级保护）"],
+        rationale=f"plan-generation format guard degraded ({result.verdict})",
+        output_guard=result.verdict,
+    )
+
+
 class CognitionBrain(BrainInterface):
     def __init__(
         self,
@@ -298,6 +361,7 @@ class CognitionBrain(BrainInterface):
         output_guard_enabled: bool | None = None,
         research_guard_enabled: bool | None = None,
         structured_output_gateway_enabled: bool | None = None,
+        llm_format_guard_enabled: bool | None = None,
     ) -> None:
         if isinstance(gateway, OpenAICompatibleLLMAdapter):
             self._gateway: LLMGatewayInterface = LLMGateway(
@@ -309,6 +373,7 @@ class CognitionBrain(BrainInterface):
         self._output_guard_enabled_override: bool | None = output_guard_enabled
         self._research_guard_enabled_override: bool | None = research_guard_enabled
         self._structured_output_gateway_enabled_override: bool | None = structured_output_gateway_enabled
+        self._llm_format_guard_enabled_override: bool | None = llm_format_guard_enabled
         # V5.5.x: bounded per-operation failure counters (op -> consecutive guarded fallbacks)
         self._guard_failure_counts: dict[str, int] = {}
 
@@ -323,6 +388,21 @@ class CognitionBrain(BrainInterface):
         if self._output_guard_enabled_override is None:
             return get_goal_plan_guard_config().enabled
         return self._output_guard_enabled_override
+
+    @property
+    def llm_format_guard_enabled(self) -> bool:
+        """V5.6 M1: feature-flagged LLM output format guard for goal/plan generation (default OFF).
+
+        When enabled, goal/plan generation applies a fixed JSON format contract,
+        a hard output length cap, empty / unclosed / overlong detection, and at
+        most one bounded retry after shortening background context; every
+        failure degrades to a stable diagnostic proposal instead of an
+        unhandled exception. When disabled (default) the original parsing path
+        is completely unchanged.
+        """
+        if self._llm_format_guard_enabled_override is not None:
+            return self._llm_format_guard_enabled_override
+        return is_llm_format_guard_enabled()
 
     @property
     def structured_output_gateway_enabled(self) -> bool:
@@ -399,6 +479,95 @@ class CognitionBrain(BrainInterface):
             return schema_cls.model_validate(data)
         except Exception:
             return candidate
+
+    async def _format_guarded_structured_call(
+        self,
+        *,
+        operation: str,
+        system_prompt: str,
+        user_payload: dict[str, Any],
+        schema_cls: type,
+        limit: int,
+        required_fields: tuple[str, ...],
+        report: OutputGuardReport,
+    ) -> tuple[Any | None, FormatGuardResult]:
+        """One format-guarded structured LLM call (feature-flagged, default OFF).
+
+        Applies the fixed format contract to the system prompt (single closed
+        JSON object, no markdown fences / prose, hard character cap), then
+        deterministically checks the output:
+          - empty / whitespace-only output -> stable diagnostic failure, no retry
+          - overlong / unclosed JSON / unclosed Markdown / malformed output ->
+            at most ONE bounded retry after shortening background context
+          - any other exception (timeout, budget, ...) -> stable diagnostic
+            failure (never an unhandled exception)
+        Returns ``(candidate_or_None, result)``; ``result`` always carries a
+        stable verdict code for end-to-end auditability. Never raises.
+        """
+        cfg = get_llm_format_guard_config()
+        max_retries = max(0, min(1, int(cfg.max_retries)))
+        prompt = system_prompt + build_format_guard_rule(limit)
+
+        async def _one_call(
+            call_prompt: str, call_payload: dict[str, Any]
+        ) -> tuple[Any | None, BaseException | None]:
+            try:
+                return (
+                    await self._gateway.complete_structured(
+                        operation=operation,
+                        system_prompt=call_prompt,
+                        user_payload=call_payload,
+                        schema_cls=schema_cls,
+                    ),
+                    None,
+                )
+            except Exception as exc:  # stable diagnostic state, never an unhandled exception
+                return None, exc
+
+        candidate, error = await _one_call(prompt, user_payload)
+        if error is None:
+            result = check_format_guard_output(
+                self._candidate_raw_text(candidate),
+                limit=limit,
+                required_fields=required_fields,
+            )
+        else:
+            result = classify_format_guard_error(error)
+        if result.ok:
+            return candidate, result
+        if result.verdict == FORMAT_GUARD_EMPTY or max_retries == 0:
+            return None, result
+
+        # Bounded retry (at most once) with shortened background context.
+        report.retry_count += 1
+        report.degraded_retry_count += 1
+        retry_prompt = prompt + build_format_guard_retry_rule(result.verdict, limit)
+        retry_candidate, retry_error = await _one_call(
+            retry_prompt, shorten_context_for_retry(user_payload)
+        )
+        if retry_error is None:
+            retry_result = check_format_guard_output(
+                self._candidate_raw_text(retry_candidate),
+                limit=limit,
+                required_fields=required_fields,
+            )
+        else:
+            retry_result = classify_format_guard_error(retry_error)
+        if retry_result.ok:
+            retry_result.verdict = FORMAT_GUARD_RETRY_OK
+            retry_result.retried = True
+            retry_result.attempts = 2
+            retry_result.reason = f"recovered after one bounded retry (first failure: {result.verdict})"
+            return retry_candidate, retry_result
+        return None, FormatGuardResult(
+            verdict=FORMAT_GUARD_RETRY_EXHAUSTED,
+            ok=False,
+            raw_chars=retry_result.raw_chars,
+            limit=limit,
+            reason=f"{result.verdict} -> {retry_result.verdict}",
+            retried=True,
+            attempts=2,
+        )
 
     def preflight_codex_output(
         self,
@@ -899,6 +1068,38 @@ class CognitionBrain(BrainInterface):
             payload["self_edit_policy_mode"] = context.self_edit_policy_mode
             if context.pending_self_edits:
                 payload["pending_self_edits"] = context.pending_self_edits[:3]
+        if self.llm_format_guard_enabled:
+            # V5.6 M1: feature-flagged LLM output format guard (default OFF).
+            # Fixed format contract + hard length cap + empty/unclosed/overlong
+            # detection + at most one bounded retry with shortened background;
+            # every failure degrades to a stable diagnostic proposal.
+            guard_cfg = get_llm_format_guard_config()
+            report = OutputGuardReport()
+            candidate, result = await self._format_guarded_structured_call(
+                operation="generate_goal",
+                system_prompt=system_prompt,
+                user_payload=payload,
+                schema_cls=GoalProposal,
+                limit=int(guard_cfg.max_goal_chars),
+                required_fields=tuple(guard_cfg.goal_required_fields),
+                report=report,
+            )
+            report.verdict = result.verdict
+            report.consecutive_failures = self._record_guard_outcome(
+                "generate_goal", result.verdict in FORMAT_GUARD_FAILURE_VERDICTS
+            )
+            if candidate is None:
+                proposal = _format_guard_degraded_goal_proposal(
+                    drive_type=str(context.decision.selected_drive or ""),
+                    result=result,
+                    report=report,
+                )
+            else:
+                proposal = candidate
+                if not proposal.drive_type:
+                    proposal = proposal.model_copy(update={"drive_type": str(context.decision.selected_drive or "")})
+                proposal = proposal.model_copy(update={"output_guard": result.verdict})
+            return proposal.model_copy(update={"output_guard_report": report})
         if self.output_guard_enabled:
             report = OutputGuardReport()
             fail_closed_hits = self._guard_fail_closed_armed("generate_goal")
@@ -1105,6 +1306,31 @@ class CognitionBrain(BrainInterface):
             if context.pending_self_edits:
                 payload["pending_self_edits"] = context.pending_self_edits[:3]
         goal_title = str(context.goal.title or "") if context.goal else ""
+        if self.llm_format_guard_enabled:
+            # V5.6 M1: feature-flagged LLM output format guard (default OFF)
+            # for plan generation (same contract as goal generation).
+            guard_cfg = get_llm_format_guard_config()
+            report = OutputGuardReport()
+            candidate, result = await self._format_guarded_structured_call(
+                operation="plan",
+                system_prompt=system_prompt,
+                user_payload=payload,
+                schema_cls=ActionPlan,
+                limit=int(guard_cfg.max_plan_chars),
+                required_fields=tuple(guard_cfg.plan_required_fields),
+                report=report,
+            )
+            report.verdict = result.verdict
+            report.consecutive_failures = self._record_guard_outcome(
+                "plan", result.verdict in FORMAT_GUARD_FAILURE_VERDICTS
+            )
+            if candidate is None:
+                plan_obj = _format_guard_degraded_action_plan(goal_title, result, report)
+            else:
+                plan_obj = candidate
+                plan_obj = _budget_capped_plan_timeout(plan_obj, context.budget_remaining)
+                plan_obj = plan_obj.model_copy(update={"output_guard": result.verdict})
+            return plan_obj.model_copy(update={"output_guard_report": report})
         if self.output_guard_enabled:
             report = OutputGuardReport()
             fail_closed_hits = self._guard_fail_closed_armed("plan")

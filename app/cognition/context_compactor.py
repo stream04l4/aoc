@@ -342,3 +342,65 @@ def compact_interest_portfolio(items: list[dict[str, Any]], *, max_items: int = 
 
 def estimate_payload_chars(payload: Any) -> int:
     return len(json.dumps(payload, ensure_ascii=False, default=str))
+
+
+# ---------------------------------------------------------------------------
+# Bounded retry context shortening (V5.6 M1 LLM output format guard).
+# When the format guard retries after a parse failure, background context is
+# aggressively shortened (fewer items, tighter text budgets) so the model has
+# less material to echo and is steered toward a shorter, closed JSON object.
+# ---------------------------------------------------------------------------
+
+_RETRY_KEEP_ESSENTIALS = frozenset({
+    "drives",
+    "decision",
+    "assessment",
+    "budget_remaining",
+    "available_agents",
+})
+
+
+def _shrink_retry_item(item: Any, max_chars: int) -> Any:
+    """Bound one list item's text fields for a retry prompt (never raises)."""
+    if isinstance(item, dict):
+        return {
+            key: (_trim_text(value, max_chars) if isinstance(value, str) else value)
+            for key, value in item.items()
+        }
+    if isinstance(item, str):
+        return _trim_text(item, max_chars)
+    return item
+
+
+def shorten_context_for_retry(
+    user_payload: dict[str, Any],
+    *,
+    keep_items: int = 2,
+    max_item_chars: int = 120,
+) -> dict[str, Any]:
+    """Deterministically shorten background context for one bounded guard retry (never raises).
+
+    Keeps the decision essentials (drives, decision, assessment, budget,
+    available agents) at full item count with trimmed text fields; every other
+    list-valued background section keeps at most ``keep_items`` items with
+    string fields trimmed to ``max_item_chars``. Returns a NEW payload dict;
+    the input payload is never mutated.
+    """
+    if not isinstance(user_payload, dict):
+        return {}
+    keep = max(0, int(keep_items))
+    shortened: dict[str, Any] = {}
+    for key, value in user_payload.items():
+        if isinstance(value, list):
+            items = value if key in _RETRY_KEEP_ESSENTIALS else value[:keep]
+            shortened[key] = [_shrink_retry_item(item, max_item_chars) for item in items]
+        elif isinstance(value, dict):
+            shortened[key] = {
+                sub_key: (_trim_text(sub_value, max_item_chars) if isinstance(sub_value, str) else sub_value)
+                for sub_key, sub_value in value.items()
+            }
+        elif isinstance(value, str):
+            shortened[key] = _trim_text(value, max_item_chars)
+        else:
+            shortened[key] = value
+    return shortened
