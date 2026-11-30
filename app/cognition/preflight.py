@@ -1115,6 +1115,100 @@ def structured_output_preflight(raw: str | None, *, kind: str = "plan") -> Struc
 
 
 # ---------------------------------------------------------------------------
+# Post-model-call output stabilization (V5.6; deterministic, no LLM traffic)
+#
+# Bounded stabilization applied to raw model content right after a model call
+# returns (wired into CognitionBrain._run_structured_output_gateway):
+#   1. Detects empty or whitespace-only model content (STAB_EMPTY).
+#   2. Passes through valid non-empty closed JSON objects (STAB_OK).
+#   3. Applies the bounded deterministic structured repair for unclosed JSON,
+#      unbalanced brackets, or truncated structures (STAB_REPAIRED).
+#   4. Reports STAB_UNRECOVERABLE when no safe repair exists; the caller then
+#      performs AT MOST ONE compact retry (compact-prompt rule, same schema
+#      and payload — original format requirements preserved, output size
+#      capped by the compact rule) and must fail closed afterwards.
+# The repair reuses the existing content-preserving candidate pipeline
+# (fence strip, balanced extraction, trim-to-last-balanced, container close);
+# it never invents content, never amplifies the structure, and never raises.
+# ---------------------------------------------------------------------------
+
+STAB_OK = "STAB_OK"
+STAB_EMPTY = "STAB_EMPTY"
+STAB_REPAIRED = "STAB_REPAIRED"
+STAB_UNRECOVERABLE = "STAB_UNRECOVERABLE"
+
+
+class ModelContentStabilization(BaseModel):
+    """Deterministic outcome of one post-model-call stabilization pass."""
+
+    status: str  # STAB_OK | STAB_EMPTY | STAB_REPAIRED | STAB_UNRECOVERABLE
+    json_text: str = ""  # valid closed JSON object text when STAB_OK / STAB_REPAIRED
+    raw_chars: int = 0
+    notes: list[str] = Field(default_factory=list)
+
+
+def stabilize_model_content(raw: str | None, *, kind: str = "plan") -> ModelContentStabilization:
+    """Deterministic post-model-call stabilization for one raw model content.
+
+    1. Detects empty or whitespace-only model content (STAB_EMPTY).
+    2. Already-valid, non-empty closed JSON objects pass through as STAB_OK.
+    3. Unclosed JSON, unbalanced brackets, or truncated structures get the
+       bounded deterministic structured repair (STAB_REPAIRED); the repaired
+       text always parses to a top-level object carrying the kind's required
+       content fields, with no invented content and no size amplification.
+    4. Otherwise STAB_UNRECOVERABLE: the caller may perform at most one
+       compact retry (same schema, compact output rule) and must then fail
+       closed. Parseable JSON whose required content fields are empty is
+       reported as STAB_EMPTY so the caller can request compact content.
+       Never raises.
+    """
+    kind_norm = _normalize_preflight_kind(kind)
+    text = "" if raw is None else str(raw)
+    try:
+        if not text.strip():
+            return ModelContentStabilization(
+                status=STAB_EMPTY, raw_chars=len(text), notes=["model content is empty or whitespace-only"]
+            )
+        try:
+            data = json.loads(_strip_code_fences(text))
+        except (json.JSONDecodeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            if _preflight_has_content(data, kind_norm):
+                return ModelContentStabilization(
+                    status=STAB_OK,
+                    json_text=json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                    raw_chars=len(text),
+                )
+            return ModelContentStabilization(
+                status=STAB_EMPTY,
+                raw_chars=len(text),
+                notes=["parseable JSON object but required content fields are empty"],
+            )
+        for candidate in _repair_candidates(text):
+            try:
+                repaired = json.loads(candidate)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(repaired, dict) and _preflight_has_content(repaired, kind_norm):
+                return ModelContentStabilization(
+                    status=STAB_REPAIRED,
+                    json_text=candidate,
+                    raw_chars=len(text),
+                    notes=["bounded deterministic repair closed the truncated structure"],
+                )
+        return ModelContentStabilization(
+            status=STAB_UNRECOVERABLE,
+            raw_chars=len(text),
+            notes=["unclosed/unbalanced/truncated structure beyond safe bounded repair"],
+        )
+    except Exception as exc:  # pragma: no cover - defensive net: stabilization must never raise
+        return ModelContentStabilization(
+            status=STAB_UNRECOVERABLE, raw_chars=len(text), notes=[f"stabilization internal error: {exc}"]
+        )
+
+
+# ---------------------------------------------------------------------------
 # Structured-Output Gateway (V5.5.x; feature-flagged, default OFF)
 #
 # Bounded gateway for plan/goal generation LLM output:

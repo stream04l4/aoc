@@ -65,6 +65,7 @@ from app.cognition.preflight import (
     GUARD_TRUNCATED,
     PREFLIGHT_FALLBACK,
     PREFLIGHT_REPAIRED,
+    STAB_REPAIRED,
     conservative_action_plan,
     conservative_goal_proposal,
     get_goal_plan_guard_config,
@@ -74,6 +75,7 @@ from app.cognition.preflight import (
     is_structured_output_gateway_enabled,
     protect_goal_output,
     protect_plan_output,
+    stabilize_model_content,
     structured_output_preflight,
     trim_prompt_for_gateway,
 )
@@ -455,6 +457,46 @@ class CognitionBrain(BrainInterface):
         except BrainSchemaError:
             return None, "schema_error"
 
+    def _stabilize_gateway_candidate(
+        self,
+        candidate: Any,
+        *,
+        kind: str,
+        report: OutputGuardReport,
+    ) -> Any:
+        """Deterministic post-model-call stabilization for one gateway candidate.
+
+        Applied right after each bounded model call:
+          - empty or whitespace-only content is detected and the candidate
+            passes through untouched so the loop performs at most ONE
+            compact retry (compact-prompt rule, same schema/payload, capped
+            output size — original format requirements preserved);
+          - unclosed JSON, unbalanced brackets, or truncated structures get
+            the bounded deterministic structured repair and the repaired
+            closed JSON object replaces the candidate (report.repair_count);
+          - valid non-empty closed output passes through unchanged (no
+            repair, no extra retry).
+        Never raises; any internal error returns the candidate unchanged so
+        the original validation / single-compact-retry / fail-closed
+        behavior is preserved.
+        """
+        if candidate is None:
+            return None
+        try:
+            if isinstance(candidate, str):
+                raw_text = candidate
+            elif hasattr(candidate, "model_dump_json"):
+                raw_text = candidate.model_dump_json()
+            else:
+                raw_text = json.dumps(candidate, ensure_ascii=False, default=str)
+            stab = stabilize_model_content(raw_text, kind=kind)
+            if stab.status == STAB_REPAIRED:
+                report.repair_count += 1
+                return json.loads(stab.json_text)
+            return candidate
+        except Exception:
+            return candidate
+
     async def _run_structured_output_gateway(
         self,
         *,
@@ -469,6 +511,10 @@ class CognitionBrain(BrainInterface):
 
         - Trims the system prompt to a bounded length (deterministic trim).
         - Runs each LLM call under a bounded timeout budget.
+        - Stabilizes each candidate post-model-call: detects empty or
+          whitespace-only content and applies the bounded deterministic
+          structured repair for unclosed JSON / unbalanced brackets /
+          truncated structures before validation.
         - Validates the candidate as non-empty JSON (empty content / invalid
           JSON / truncated output / missing required fields) via
           gateway_validate_candidate.
@@ -499,6 +545,12 @@ class CognitionBrain(BrainInterface):
                 last_failure = failure
                 continue
             last_failure = None
+            # Deterministic post-model-call stabilization: empty-content
+            # detection + bounded structured repair (unclosed JSON /
+            # unbalanced brackets / truncated structure). Unrecoverable or
+            # empty content keeps the candidate so the loop performs at most
+            # ONE compact retry, then fails closed.
+            candidate = self._stabilize_gateway_candidate(candidate, kind=kind, report=report)
             verdict = gateway_validate_candidate(candidate, kind=kind)
             if verdict.ok:
                 return candidate, verdict.reason_code, False
