@@ -1456,3 +1456,141 @@ def gateway_validate_candidate(
     raw = candidate if isinstance(candidate, str) else _dump_candidate(candidate)
     cfg = (config or _goal_plan_guard_config).model_copy(update={"enabled": True})
     return guard_candidate_output(raw, kind=_normalize_preflight_kind(kind), config=cfg)
+
+
+# ---------------------------------------------------------------------------
+# Codex Output Preflight (bounded, JSON-safe, deterministic, never raises)
+#
+# Classifies one raw Codex output into exactly one of four statuses:
+#   valid         -> closed structured JSON object/array; parsed payload returned
+#   empty         -> None / whitespace-only content
+#   unclosed_json -> truncated, unbalanced, or otherwise malformed JSON content
+#   timeout       -> the caller reports the bounded wait expired
+# Every non-valid outcome carries a deterministic reason code so the execution
+# layer can record WHY it degraded and which fallback execution mode
+# (brain_research / skill_first) it selected. The wrapper is JSON-safe: it
+# never raises, whatever the input.
+# ---------------------------------------------------------------------------
+
+CODEX_PREFLIGHT_VALID = "valid"
+CODEX_PREFLIGHT_EMPTY = "empty"
+CODEX_PREFLIGHT_UNCLOSED_JSON = "unclosed_json"
+CODEX_PREFLIGHT_TIMEOUT = "timeout"
+
+CODEX_PREFLIGHT_REASON_TIMEOUT = "CODEX_OUTPUT_TIMEOUT"
+CODEX_PREFLIGHT_REASON_EMPTY = "CODEX_OUTPUT_EMPTY"
+CODEX_PREFLIGHT_REASON_UNCLOSED_JSON = "CODEX_OUTPUT_UNCLOSED_JSON"
+
+CODEX_PREFLIGHT_STATUSES = frozenset(
+    {
+        CODEX_PREFLIGHT_VALID,
+        CODEX_PREFLIGHT_EMPTY,
+        CODEX_PREFLIGHT_UNCLOSED_JSON,
+        CODEX_PREFLIGHT_TIMEOUT,
+    }
+)
+
+# Feature flag for the brain-level Codex output preflight integration
+# (default OFF keeps the original plan-generation degradation path unchanged).
+CODEX_OUTPUT_PREFLIGHT_ENV = "AOC_CODEX_OUTPUT_PREFLIGHT"
+CODEX_OUTPUT_PREFLIGHT_VERSION = "v1"
+
+
+def is_codex_output_preflight_enabled() -> bool:
+    """Feature flag for the bounded Codex output preflight (default OFF).
+
+    Enabled when ``AOC_CODEX_OUTPUT_PREFLIGHT`` is truthy (1/true/yes/on).
+    Default OFF keeps the original generation / degradation path completely
+    unchanged.
+    """
+    return os.environ.get(CODEX_OUTPUT_PREFLIGHT_ENV, "").strip().lower() in _TRUTHY_FLAGS
+
+
+class CodexOutputPreflightResult(BaseModel):
+    """Outcome of one bounded, JSON-safe preflight pass over a raw Codex output."""
+
+    status: str  # valid | empty | unclosed_json | timeout
+    reason: str = ""  # deterministic reason code ("" when status == valid)
+    payload: Any = None  # parsed structured object when status == valid
+    raw_chars: int = 0
+    notes: list[str] = Field(default_factory=list)
+
+
+def classify_codex_output(
+    raw: str | None,
+    *,
+    timed_out: bool = False,
+    malformed: bool = False,
+    timeout_seconds: float | int | None = None,
+) -> CodexOutputPreflightResult:
+    """Bounded JSON-safe classifier for one raw Codex output (never raises).
+
+    Classification rules (first match wins):
+      - ``timed_out=True`` -> status ``timeout``: the bounded wait expired
+        before a usable output arrived (deterministic reason recorded).
+      - ``None`` / whitespace-only content -> status ``empty`` (deterministic
+        reason recorded); when the caller asserts the model DID emit content
+        that failed JSON parsing (``malformed=True`` with no captured text),
+        the outcome is ``unclosed_json`` instead of ``empty``.
+      - closed structured JSON object (dict) or array (list), code fences
+        tolerated -> status ``valid`` with the parsed payload (unchanged
+        behavior downstream).
+      - anything else (unclosed / unbalanced / malformed JSON, non-object
+        scalars) -> status ``unclosed_json`` (deterministic reason recorded).
+    """
+    text = "" if raw is None else str(raw)
+    raw_chars = len(text)
+    try:
+        if timed_out:
+            note = "bounded wait expired before a usable Codex output arrived"
+            if timeout_seconds is not None:
+                note = f"bounded wait ({timeout_seconds}s) expired before a usable Codex output arrived"
+            return CodexOutputPreflightResult(
+                status=CODEX_PREFLIGHT_TIMEOUT,
+                reason=CODEX_PREFLIGHT_REASON_TIMEOUT,
+                raw_chars=raw_chars,
+                notes=[note],
+            )
+        stripped = text.strip()
+        if not stripped:
+            if malformed:
+                return CodexOutputPreflightResult(
+                    status=CODEX_PREFLIGHT_UNCLOSED_JSON,
+                    reason=CODEX_PREFLIGHT_REASON_UNCLOSED_JSON,
+                    raw_chars=raw_chars,
+                    notes=["model emitted content that failed JSON parsing (no usable text captured)"],
+                )
+            return CodexOutputPreflightResult(
+                status=CODEX_PREFLIGHT_EMPTY,
+                reason=CODEX_PREFLIGHT_REASON_EMPTY,
+                raw_chars=raw_chars,
+                notes=["codex output is empty or whitespace-only"],
+            )
+        try:
+            data = json.loads(_strip_code_fences(stripped))
+        except (json.JSONDecodeError, ValueError):
+            data = None
+        if isinstance(data, (dict, list)):
+            return CodexOutputPreflightResult(
+                status=CODEX_PREFLIGHT_VALID,
+                payload=data,
+                raw_chars=raw_chars,
+                notes=["closed structured JSON"],
+            )
+        closure = check_code_structure_closure(stripped)
+        note = "codex output is not a closed structured JSON object"
+        if not closure.closed and closure.notes:
+            note += f" (unclosed structure: {closure.notes[0]})"
+        return CodexOutputPreflightResult(
+            status=CODEX_PREFLIGHT_UNCLOSED_JSON,
+            reason=CODEX_PREFLIGHT_REASON_UNCLOSED_JSON,
+            raw_chars=raw_chars,
+            notes=[note],
+        )
+    except Exception as exc:  # pragma: no cover - defensive net: preflight must never raise
+        return CodexOutputPreflightResult(
+            status=CODEX_PREFLIGHT_UNCLOSED_JSON,
+            reason=CODEX_PREFLIGHT_REASON_UNCLOSED_JSON,
+            raw_chars=raw_chars,
+            notes=[f"codex-output preflight internal error, classified as unclosed_json: {exc}"],
+        )

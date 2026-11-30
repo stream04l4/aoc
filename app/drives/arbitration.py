@@ -917,3 +917,73 @@ class TimeoutRerouter:
             self._reroute_counts.clear()
         else:
             self._reroute_counts.pop(key, None)
+
+
+# ---------------------------------------------------------------------------
+# Codex output preflight degradation (additive, deterministic; zero LLM, zero network).
+#
+# When the cognition layer's bounded Codex output preflight classifies a model
+# output as invalid (empty / unclosed_json) or timed out, the execution layer
+# must degrade WITHOUT raising: select a fallback execution mode
+# (brain_research or skill_first) and record a deterministic reason so the
+# degradation is auditable end-to-end.
+# ---------------------------------------------------------------------------
+
+CODEX_PREFLIGHT_FALLBACK_RESEARCH = "brain_research"
+CODEX_PREFLIGHT_FALLBACK_SKILL_FIRST = "skill_first"
+CODEX_PREFLIGHT_FALLBACK_AGENT_RESEARCH = "brain_research"
+CODEX_PREFLIGHT_FALLBACK_AGENT_SKILL = "skill_runtime"
+CODEX_PREFLIGHT_FALLBACK_PERMISSION = "L0"
+
+_SKILL_AGENT_HINTS = {"skill_runtime", "skill_first"}
+
+
+class CodexPreflightDegradation(BaseModel):
+    """Deterministic fallback decision for one codex-output-preflight failure."""
+
+    reason_code: str = ""
+    fallback_execution_mode: str = CODEX_PREFLIGHT_FALLBACK_RESEARCH  # brain_research | skill_first
+    fallback_assigned_agent: str = CODEX_PREFLIGHT_FALLBACK_AGENT_RESEARCH
+    fallback_permission_level: str = CODEX_PREFLIGHT_FALLBACK_PERMISSION
+    recorded_reason: str = ""
+    notes: list[str] = Field(default_factory=list)
+
+
+def select_codex_preflight_fallback_mode(reason_code: str, *, original_assigned_agent: str = "") -> str:
+    """Deterministic fallback execution mode for one codex-output-preflight failure.
+
+    ``skill_first`` only when the failed path already explicitly targeted the
+    skill runtime; otherwise in-kernel ``brain_research`` (L0, bounded, no
+    external dispatch). Never raises.
+    """
+    agent = str(original_assigned_agent or "").strip().lower()
+    if agent in _SKILL_AGENT_HINTS:
+        return CODEX_PREFLIGHT_FALLBACK_SKILL_FIRST
+    return CODEX_PREFLIGHT_FALLBACK_RESEARCH
+
+
+def codex_preflight_degradation(reason_code: str, *, original_assigned_agent: str = "") -> CodexPreflightDegradation:
+    """Build the deterministic degradation decision for one codex-output-preflight failure.
+
+    Records WHY the execution degraded (``reason_code`` + ``recorded_reason``)
+    and selects the bounded fallback execution mode. Never raises.
+    """
+    code = str(reason_code or "").strip() or "CODEX_OUTPUT_INVALID"
+    mode = select_codex_preflight_fallback_mode(code, original_assigned_agent=original_assigned_agent)
+    agent = (
+        CODEX_PREFLIGHT_FALLBACK_AGENT_SKILL
+        if mode == CODEX_PREFLIGHT_FALLBACK_SKILL_FIRST
+        else CODEX_PREFLIGHT_FALLBACK_AGENT_RESEARCH
+    )
+    recorded = (
+        f"codex output preflight failed ({code}); degraded to {mode} execution "
+        f"with deterministic reason {code}"
+    )
+    return CodexPreflightDegradation(
+        reason_code=code,
+        fallback_execution_mode=mode,
+        fallback_assigned_agent=agent,
+        fallback_permission_level=CODEX_PREFLIGHT_FALLBACK_PERMISSION,
+        recorded_reason=recorded,
+        notes=[recorded],
+    )

@@ -58,6 +58,9 @@ from app.cognition.interfaces import (
 )
 from app.cognition.llm_adapter import BrainTimeoutError, OpenAICompatibleLLMAdapter
 from app.cognition.preflight import (
+    CODEX_PREFLIGHT_TIMEOUT,
+    CODEX_PREFLIGHT_VALID,
+    CodexOutputPreflightResult,
     GUARD_EMPTY,
     GUARD_MALFORMED_JSON,
     GUARD_MISSING_FIELD,
@@ -66,11 +69,13 @@ from app.cognition.preflight import (
     PREFLIGHT_FALLBACK,
     PREFLIGHT_REPAIRED,
     STAB_REPAIRED,
+    classify_codex_output,
     conservative_action_plan,
     conservative_goal_proposal,
     get_goal_plan_guard_config,
     gateway_validate_candidate,
     get_structured_output_gateway_config,
+    is_codex_output_preflight_enabled,
     is_structured_output_preflight_enabled,
     is_structured_output_gateway_enabled,
     protect_goal_output,
@@ -80,7 +85,7 @@ from app.cognition.preflight import (
     trim_prompt_for_gateway,
 )
 from app.core.enums import PermissionLevel
-from app.drives.arbitration import CODE_EXECUTION_MODES, derive_code_execution_timeout
+from app.drives.arbitration import CODE_EXECUTION_MODES, codex_preflight_degradation, derive_code_execution_timeout
 from app.drives.interfaces import DriveState
 from app.perception.interfaces import Observation
 from app.perception.world.security import wrap_untrusted_world_event
@@ -170,6 +175,11 @@ _GUARD_FAILURE_VERDICTS = frozenset({
     GUARD_FAIL_CLOSED,
     PREFLIGHT_FALLBACK,
 })
+
+# Guard reason codes that indicate the model DID emit content but it failed to
+# parse as structured JSON (used by the codex-output preflight to classify
+# "unclosed_json" when no raw text was captured).
+_CODEX_MALFORMED_HINT_CODES = frozenset({GUARD_MALFORMED_JSON, "LLM_SCHEMA_RETRY_EXHAUSTED"})
 
 
 async def _timeout_backoff_sleep(retry_index: int) -> None:
@@ -328,6 +338,19 @@ class CognitionBrain(BrainInterface):
             return is_structured_output_gateway_enabled()
         return self._structured_output_gateway_enabled_override
 
+    @property
+    def codex_output_preflight_enabled(self) -> bool:
+        """V5.5.x: bounded Codex output preflight for plan generation (default OFF).
+
+        When enabled, a plan-generation failure after the bounded budget is
+        classified (valid / empty / unclosed_json / timeout) by the JSON-safe
+        codex-output preflight; invalid or timed-out output degrades to the
+        arbitration-selected fallback execution mode (brain_research /
+        skill_first) with a recorded deterministic reason. Default OFF keeps
+        the original degradation path completely unchanged.
+        """
+        return is_codex_output_preflight_enabled()
+
     def _guard_fail_closed_armed(self, operation: str) -> int:
         """Consecutive-failure count for one operation; >= max_consecutive_failures
         means the next generation must fail closed WITHOUT any LLM call."""
@@ -376,6 +399,85 @@ class CognitionBrain(BrainInterface):
             return schema_cls.model_validate(data)
         except Exception:
             return candidate
+
+    def preflight_codex_output(
+        self,
+        raw: str | None,
+        *,
+        timed_out: bool = False,
+        malformed: bool = False,
+        timeout_seconds: float | int | None = None,
+        report: OutputGuardReport | None = None,
+    ) -> CodexOutputPreflightResult:
+        """Bounded JSON-safe preflight for one raw Codex output (never raises).
+
+        Classifies the output as valid / empty / unclosed_json / timeout. For
+        non-valid outcomes the deterministic reason is recorded on
+        ``report.verdict`` (when a report is provided) so the degradation
+        reason is auditable end-to-end; valid structured output passes
+        through untouched.
+        """
+        result = classify_codex_output(
+            raw, timed_out=timed_out, malformed=malformed, timeout_seconds=timeout_seconds
+        )
+        if report is not None and result.status != CODEX_PREFLIGHT_VALID and result.reason:
+            report.verdict = result.reason
+        return result
+
+    @staticmethod
+    def _candidate_raw_text(candidate: Any) -> str:
+        """Serialize one structured candidate to raw text for preflight (never raises)."""
+        if candidate is None:
+            return ""
+        if isinstance(candidate, str):
+            return candidate
+        try:
+            if hasattr(candidate, "model_dump_json"):
+                return candidate.model_dump_json()
+            return json.dumps(candidate, ensure_ascii=False, default=str)
+        except Exception:
+            return ""
+
+    def _codex_preflight_degraded_plan(
+        self,
+        goal_title: str,
+        preflight: CodexOutputPreflightResult,
+        report: OutputGuardReport,
+        *,
+        original_assigned_agent: str = "",
+    ) -> ActionPlan:
+        """Degraded ActionPlan after a codex-output-preflight failure (never raises).
+
+        The fallback execution mode (brain_research | skill_first) is selected
+        deterministically by ``app.drives.arbitration.codex_preflight_degradation``
+        and the preflight reason code is recorded on the plan (``output_guard``
+        + ``rationale``) and on ``report.verdict``. A timeout degrades to a
+        no-op skip; empty / unclosed content degrades to a bounded in-kernel
+        L0 research pass, or to a recorded no-op when the fallback targets the
+        skill runtime (no validated skill binding is available to invoke).
+        """
+        degradation = codex_preflight_degradation(
+            preflight.reason, original_assigned_agent=original_assigned_agent
+        )
+        reason = preflight.reason or degradation.reason_code
+        report.verdict = reason
+        is_timeout = preflight.status == CODEX_PREFLIGHT_TIMEOUT
+        is_skill_fallback = degradation.fallback_execution_mode == "skill_first"
+        return ActionPlan(
+            should_execute=not is_timeout and not is_skill_fallback,
+            goal_title=str(goal_title or "").strip()[:64] or "（降级）Codex 输出预检失败",
+            objective=(
+                f"本轮降级处理：Codex 输出预检判定 {preflight.status}（{reason}），"
+                f"执行模式降级为 {degradation.fallback_execution_mode}（{degradation.recorded_reason}）。"
+            ),
+            execution_mode=degradation.fallback_execution_mode,
+            assigned_agent=degradation.fallback_assigned_agent,
+            timeout_seconds=120,
+            permission_level=degradation.fallback_permission_level,
+            success_criteria=["本轮降级保护：记录确定性原因并选择受限回退执行模式"],
+            rationale=degradation.recorded_reason,
+            output_guard=reason,
+        )
 
     @property
     def research_guard_enabled(self) -> bool:
@@ -592,7 +694,8 @@ class CognitionBrain(BrainInterface):
           gateway_validate_candidate.
         - Allows at most ONE bounded regeneration (compact-prompt retry), so
           at most 2 LLM calls per generation — no infinite retries.
-        - Otherwise returns ``(None, reason_code, exhausted_on_timeout)`` so
+        - Otherwise returns ``(None, reason_code, exhausted_on_timeout,
+          last_raw_text)`` so
           the caller deterministically fails closed. Never raises for
           output-quality issues.
         """
@@ -601,6 +704,7 @@ class CognitionBrain(BrainInterface):
         last_failure: str | None = None
         last_verdict_code: str = GUARD_MALFORMED_JSON
         retry_rule = ""
+        last_raw_text = ""
         for attempt in range(2):  # bounded: initial call + at most one bounded regeneration
             if attempt > 0:
                 report.retry_count += 1
@@ -623,15 +727,16 @@ class CognitionBrain(BrainInterface):
             # empty content keeps the candidate so the loop performs at most
             # ONE compact retry, then fails closed.
             candidate = self._stabilize_gateway_candidate(candidate, kind=kind, report=report)
+            last_raw_text = self._candidate_raw_text(candidate)
             verdict = gateway_validate_candidate(candidate, kind=kind)
             if verdict.ok:
-                return candidate, verdict.reason_code, False
+                return candidate, verdict.reason_code, False, last_raw_text
             last_verdict_code = verdict.reason_code
         if last_failure == "timeout":
-            return None, _TIMEOUT_REASON_CODE, True
+            return None, _TIMEOUT_REASON_CODE, True, last_raw_text
         if last_failure == "schema_error":
-            return None, GUARD_MALFORMED_JSON, False
-        return None, last_verdict_code, False
+            return None, GUARD_MALFORMED_JSON, False, last_raw_text
+        return None, last_verdict_code, False, last_raw_text
 
     async def assess(
         self,
@@ -811,7 +916,7 @@ class CognitionBrain(BrainInterface):
                     proposal = proposal.model_copy(update={"drive_type": context.decision.selected_drive})
                 return proposal.model_copy(update={"output_guard_report": report})
             if self.structured_output_gateway_enabled:
-                candidate, gateway_reason_code, exhausted_on_timeout = await self._run_structured_output_gateway(
+                candidate, gateway_reason_code, exhausted_on_timeout, _last_raw = await self._run_structured_output_gateway(
                     operation="generate_goal",
                     system_prompt=system_prompt,
                     user_payload=payload,
@@ -1012,16 +1117,19 @@ class CognitionBrain(BrainInterface):
                 report.consecutive_failures = fail_closed_hits
                 return plan_obj.model_copy(update={"output_guard_report": report})
             if self.structured_output_gateway_enabled:
-                candidate, gateway_reason_code, exhausted_on_timeout = await self._run_structured_output_gateway(
-                    operation="plan",
-                    system_prompt=system_prompt,
-                    user_payload=payload,
-                    schema_cls=ActionPlan,
-                    kind="plan",
-                    report=report,
+                candidate, gateway_reason_code, exhausted_on_timeout, last_raw_codex_output = (
+                    await self._run_structured_output_gateway(
+                        operation="plan",
+                        system_prompt=system_prompt,
+                        user_payload=payload,
+                        schema_cls=ActionPlan,
+                        kind="plan",
+                        report=report,
+                    )
                 )
             else:
                 gateway_reason_code = "LLM_SCHEMA_RETRY_EXHAUSTED"
+                last_raw_codex_output = ""
                 candidate, exhausted_on_timeout = await self._complete_with_degraded_retry(
                     operation="plan",
                     system_prompt=system_prompt,
@@ -1033,7 +1141,36 @@ class CognitionBrain(BrainInterface):
                 candidate, kind="plan", schema_cls=ActionPlan, report=report
             )
             if candidate is None:
-                if exhausted_on_timeout:
+                if self.codex_output_preflight_enabled:
+                    # Bounded Codex output preflight (JSON-safe, never raises):
+                    # classify the failed output, record a deterministic reason,
+                    # and degrade to the arbitration-selected fallback mode.
+                    preflight = self.preflight_codex_output(
+                        last_raw_codex_output,
+                        timed_out=exhausted_on_timeout,
+                        malformed=(
+                            not exhausted_on_timeout
+                            and not str(last_raw_codex_output or "").strip()
+                            and gateway_reason_code in _CODEX_MALFORMED_HINT_CODES
+                        ),
+                        timeout_seconds=(
+                            get_structured_output_gateway_config().timeout_seconds
+                            if exhausted_on_timeout and self.structured_output_gateway_enabled
+                            else None
+                        ),
+                        report=report,
+                    )
+                    if preflight.status == CODEX_PREFLIGHT_VALID:
+                        # Structurally valid output rejected by the content
+                        # guard: keep the original degradation (unchanged).
+                        plan_obj = conservative_action_plan(
+                            goal_title=goal_title,
+                            reason_code=gateway_reason_code,
+                        )
+                        report.verdict = plan_obj.output_guard
+                    else:
+                        plan_obj = self._codex_preflight_degraded_plan(goal_title, preflight, report)
+                elif exhausted_on_timeout:
                     plan_obj = _timeout_degraded_action_plan(goal_title=goal_title, report=report)
                 else:
                     plan_obj = conservative_action_plan(
