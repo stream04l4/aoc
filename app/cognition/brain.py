@@ -8,6 +8,7 @@ permissions, governance configs, or external agent runners.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -62,11 +63,15 @@ from app.cognition.preflight import (
     GUARD_MISSING_FIELD,
     GUARD_OVER_LENGTH,
     GUARD_TRUNCATED,
+    PREFLIGHT_FALLBACK,
+    PREFLIGHT_REPAIRED,
     conservative_action_plan,
     conservative_goal_proposal,
     get_goal_plan_guard_config,
+    is_structured_output_preflight_enabled,
     protect_goal_output,
     protect_plan_output,
+    structured_output_preflight,
 )
 from app.core.enums import PermissionLevel
 from app.drives.arbitration import CODE_EXECUTION_MODES, derive_code_execution_timeout
@@ -157,6 +162,7 @@ _GUARD_FAILURE_VERDICTS = frozenset({
     "LLM_SCHEMA_RETRY_EXHAUSTED",
     _TIMEOUT_REASON_CODE,
     GUARD_FAIL_CLOSED,
+    PREFLIGHT_FALLBACK,
 })
 
 
@@ -276,6 +282,40 @@ class CognitionBrain(BrainInterface):
         else:
             self._guard_failure_counts.pop(operation, None)
         return self._guard_failure_counts.get(operation, 0)
+
+    def _apply_structured_output_preflight(
+        self,
+        candidate: Any | None,
+        *,
+        kind: str,
+        schema_cls: type,
+        report: OutputGuardReport | None = None,
+    ) -> Any | None:
+        """Feature-flagged structured-output preflight for plan/goal generation (default OFF).
+
+        Flag OFF: returns ``candidate`` untouched — the original LLM call path is
+        completely unchanged. Flag ON: inspects the structured LLM output
+        (serialized candidate, or the empty text when the gateway exhausted its
+        schema retries) for empty content and truncated/malformed JSON, applies
+        a bounded deterministic repair, and replaces unrecoverable output with
+        a minimal valid fallback structure (tagged PREFLIGHT_FALLBACK so the
+        consecutive-failure counter keeps working). Never raises.
+        """
+        if not is_structured_output_preflight_enabled():
+            return candidate
+        try:
+            raw_text = candidate.model_dump_json() if candidate is not None else ""
+            result = structured_output_preflight(raw_text, kind=kind)
+            if result.status not in (PREFLIGHT_REPAIRED, PREFLIGHT_FALLBACK):
+                return candidate
+            if report is not None and result.status == PREFLIGHT_REPAIRED:
+                report.repair_count += 1
+            data = json.loads(result.json_text)
+            if result.status == PREFLIGHT_FALLBACK:
+                data["output_guard"] = PREFLIGHT_FALLBACK
+            return schema_cls.model_validate(data)
+        except Exception:
+            return candidate
 
     @property
     def research_guard_enabled(self) -> bool:
@@ -545,6 +585,9 @@ class CognitionBrain(BrainInterface):
                 schema_cls=GoalProposal,
                 report=report,
             )
+            candidate = self._apply_structured_output_preflight(
+                candidate, kind="goal", schema_cls=GoalProposal, report=report
+            )
             if candidate is None:
                 if exhausted_on_timeout:
                     proposal = _timeout_degraded_goal_proposal(
@@ -731,6 +774,9 @@ class CognitionBrain(BrainInterface):
                 user_payload=payload,
                 schema_cls=ActionPlan,
                 report=report,
+            )
+            candidate = self._apply_structured_output_preflight(
+                candidate, kind="plan", schema_cls=ActionPlan, report=report
             )
             if candidate is None:
                 if exhausted_on_timeout:

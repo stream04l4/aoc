@@ -216,6 +216,11 @@ class GoalPlanOutputGuardConfig(BaseModel):
     """Tunable knobs for the goal/plan bounded-output guard (enabled=False disables it)."""
 
     enabled: bool = True
+    # V5.5.x: structured-output preflight feature flag (text-level empty /
+    # truncated-JSON detection + bounded repair + minimal fallback for
+    # plan/goal generation). Default OFF: the original LLM call path stays
+    # completely unchanged.
+    structured_output_preflight: bool = False
     max_goal_chars: int = MAX_GOAL_OUTPUT_CHARS
     max_plan_chars: int = MAX_PLAN_OUTPUT_CHARS
     soft_goal_chars: int = SOFT_GOAL_OUTPUT_CHARS

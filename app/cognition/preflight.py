@@ -11,6 +11,7 @@ Thin-kernel safety boundary executed BEFORE dispatching any external Agent:
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime
 from typing import Any, Sequence
@@ -864,3 +865,250 @@ def protect_plan_output(
     if guard_code:
         model = model.model_copy(update={"output_guard": guard_code})
     return model
+
+# ---------------------------------------------------------------------------
+# Structured-Output Preflight (V5.5.x; feature-flagged, default OFF)
+#
+# Opt-in text-level safety net for plan/goal generation LLM output:
+#   - Flag OFF (default): structured_output_preflight() reports
+#     PREFLIGHT_DISABLED and callers keep the original LLM call path unchanged.
+#   - Flag ON: inspects the raw LLM output for empty content and
+#     truncated/malformed JSON, applies a bounded deterministic repair
+#     (strip code fences -> trim to the last balanced brace/bracket ->
+#     close unbalanced containers), and returns a minimal valid fallback
+#     structure when repair fails. NEVER raises.
+# ---------------------------------------------------------------------------
+
+STRUCTURED_OUTPUT_PREFLIGHT_ENV = "AOC_STRUCTURED_OUTPUT_PREFLIGHT"
+STRUCTURED_OUTPUT_PREFLIGHT_VERSION = "v1"
+
+PREFLIGHT_DISABLED = "PREFLIGHT_DISABLED"
+PREFLIGHT_OK = "PREFLIGHT_OK"
+PREFLIGHT_REPAIRED = "PREFLIGHT_REPAIRED"
+PREFLIGHT_FALLBACK = "PREFLIGHT_FALLBACK"
+
+_TRUTHY_FLAGS = {"1", "true", "yes", "on"}
+
+# Required non-empty fields used to detect "empty content" once the JSON
+# structure itself parses cleanly.
+_PREFLIGHT_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "goal": ("title", "description"),
+    "plan": ("goal_title", "objective"),
+}
+
+# Deterministic minimal valid structures returned when repair fails
+# (conservative no-op: no action, no writes, no permission changes).
+_PREFLIGHT_MINIMAL_FALLBACK: dict[str, dict[str, Any]] = {
+    "goal": {
+        "should_act": False,
+        "title": "Minimal fallback goal (structured-output preflight)",
+        "description": "Structured-output preflight fallback: raw LLM output was empty or unrecoverable; no action proposed.",
+        "rationale": "structured-output-preflight minimal fallback",
+    },
+    "plan": {
+        "should_execute": False,
+        "goal_title": "Minimal fallback goal (structured-output preflight)",
+        "objective": "Minimal fallback plan: raw LLM output was empty or unrecoverable; no external action executed.",
+        "description": "Structured-output preflight fallback: deterministic minimal valid structure, no writes, no permission changes.",
+        "rationale": "structured-output-preflight minimal fallback",
+    },
+}
+
+
+def _normalize_preflight_kind(kind: str) -> str:
+    return "plan" if str(kind or "").strip().lower() == "plan" else "goal"
+
+
+def is_structured_output_preflight_enabled() -> bool:
+    """Feature flag for the structured-output preflight (default OFF).
+
+    Enabled when ``AOC_STRUCTURED_OUTPUT_PREFLIGHT`` is truthy (1/true/yes/on)
+    or when the process-level ``GoalPlanOutputGuardConfig`` carries
+    ``structured_output_preflight=True``. Default OFF keeps the original LLM
+    call path completely unchanged.
+    """
+    raw = os.environ.get(STRUCTURED_OUTPUT_PREFLIGHT_ENV, "").strip().lower()
+    if raw in _TRUTHY_FLAGS:
+        return True
+    return bool(_goal_plan_guard_config.structured_output_preflight)
+
+
+class StructuredOutputPreflightResult(BaseModel):
+    """Outcome of one structured-output preflight pass over raw LLM text."""
+
+    enabled: bool
+    status: str  # PREFLIGHT_DISABLED | PREFLIGHT_OK | PREFLIGHT_REPAIRED | PREFLIGHT_FALLBACK
+    json_text: str = ""  # valid JSON object text when enabled; raw passthrough when disabled
+    raw_chars: int = 0
+    notes: list[str] = Field(default_factory=list)
+
+
+def _strip_code_fences(text: str) -> str:
+    """Strip a single markdown code fence block (``` ... ```) if present."""
+    fence = re.search(r"```[^\n]*\n(.*?)\n?```", text, re.DOTALL)
+    if fence:
+        return fence.group(1).strip()
+    return text.strip()
+
+
+def _trim_to_last_balanced(text: str) -> str | None:
+    """Trim a JSON object stream to its last balanced brace/bracket position.
+
+    Keeps everything up to the last top-level member that closed completely,
+    drops any dangling fragment after it, and re-closes the outer object.
+    Returns the full stream when it is already balanced; None when no balanced
+    top-level member exists (or a stray closing bracket appears).
+    """
+    start = text.find("{")
+    if start == -1:
+        return None
+    out: list[str] = []
+    stack: list[str] = []
+    in_string = False
+    escape = False
+    last_member_end = -1
+    for ch in text[start:]:
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if not stack:
+                return None
+            stack.pop()
+            if not stack:
+                out.append(ch)
+                return "".join(out)
+        elif ch == "," and len(stack) == 1:
+            last_member_end = len(out)
+        out.append(ch)
+    if last_member_end <= 0:
+        return None
+    return "".join(out[:last_member_end]) + "}"
+
+
+def _repair_candidates(raw: str) -> list[str]:
+    """Ordered, content-preserving repair candidates (no invented content).
+
+    Pipeline stages:
+      1. strip markdown code fences,
+      2. extract the first balanced ``{...}`` object,
+      3. trim to the last balanced top-level member (unterminated tail),
+      4. close an unterminated string and unbalanced containers.
+    """
+    text = _strip_code_fences(raw)
+    if not text:
+        return []
+    candidates: list[str] = []
+    for candidate in (extract_candidate_json(text), _trim_to_last_balanced(text), repair_candidate_json(text)):
+        if candidate is not None and candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
+def bounded_json_repair(raw: str) -> str | None:
+    """Bounded deterministic repair of a raw JSON object candidate.
+
+    Returns the first repair candidate that parses to a JSON object, else None.
+    """
+    for candidate in _repair_candidates(raw):
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return candidate
+    return None
+
+
+def minimal_fallback_structure(kind: str) -> dict[str, Any]:
+    """Deterministic minimal valid structure for one kind ('goal' | 'plan')."""
+    template = _PREFLIGHT_MINIMAL_FALLBACK[_normalize_preflight_kind(kind)]
+    return dict(template)
+
+
+def _preflight_has_content(data: dict[str, Any], kind: str) -> bool:
+    """True when all kind-specific required fields carry non-empty content."""
+    required = _PREFLIGHT_REQUIRED_FIELDS[_normalize_preflight_kind(kind)]
+    return all(str(data.get(field) or "").strip() for field in required)
+
+
+def _preflight_fallback_result(kind: str, raw: str, notes: list[str]) -> StructuredOutputPreflightResult:
+    return StructuredOutputPreflightResult(
+        enabled=True,
+        status=PREFLIGHT_FALLBACK,
+        json_text=json.dumps(minimal_fallback_structure(kind), ensure_ascii=False),
+        raw_chars=len(raw),
+        notes=notes,
+    )
+
+
+def structured_output_preflight(raw: str | None, *, kind: str = "plan") -> StructuredOutputPreflightResult:
+    """Feature-flagged structured-output preflight for plan/goal generation.
+
+    Flag OFF (default): returns status PREFLIGHT_DISABLED with the raw text
+    passed through untouched — callers must continue with the original path.
+    Flag ON: inspects the raw LLM output for empty content and truncated/
+    malformed JSON, applies the bounded deterministic repair, and returns a
+    minimal valid fallback structure when repair fails. NEVER raises.
+    """
+    text = "" if raw is None else str(raw)
+    kind_norm = _normalize_preflight_kind(kind)
+    if not is_structured_output_preflight_enabled():
+        return StructuredOutputPreflightResult(
+            enabled=False, status=PREFLIGHT_DISABLED, json_text=text, raw_chars=len(text)
+        )
+    try:
+        stripped = text.strip()
+        if not stripped:
+            return _preflight_fallback_result(kind_norm, text, ["raw LLM output is empty or whitespace-only"])
+        try:
+            data = json.loads(_strip_code_fences(text))
+        except (json.JSONDecodeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            if _preflight_has_content(data, kind_norm):
+                return StructuredOutputPreflightResult(
+                    enabled=True,
+                    status=PREFLIGHT_OK,
+                    json_text=json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                    raw_chars=len(text),
+                )
+            return _preflight_fallback_result(kind_norm, text, ["parseable JSON but required content fields are empty"])
+        repaired_with_content: str | None = None
+        any_repaired = False
+        for candidate in _repair_candidates(text):
+            try:
+                data = json.loads(candidate)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            any_repaired = True
+            if _preflight_has_content(data, kind_norm):
+                repaired_with_content = candidate
+                break
+        if repaired_with_content is not None:
+            return StructuredOutputPreflightResult(
+                enabled=True,
+                status=PREFLIGHT_REPAIRED,
+                json_text=repaired_with_content,
+                raw_chars=len(text),
+                notes=["bounded deterministic repair recovered a minimal valid structure"],
+            )
+        if any_repaired:
+            return _preflight_fallback_result(kind_norm, text, ["repaired JSON lacks required content fields"])
+        return _preflight_fallback_result(kind_norm, text, ["truncated or malformed JSON beyond safe repair"])
+    except Exception as exc:  # pragma: no cover - defensive net: preflight must never raise
+        return _preflight_fallback_result(
+            kind_norm, text, [f"structured-output preflight internal error, minimal fallback used: {exc}"]
+        )
