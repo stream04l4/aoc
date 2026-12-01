@@ -90,6 +90,8 @@ from app.cognition.preflight import (
     is_codex_output_preflight_enabled,
     is_structured_output_preflight_enabled,
     is_structured_output_gateway_enabled,
+    classify_code_exec_timeout_reroute,
+    is_code_exec_timeout_reroute_enabled,
     protect_goal_output,
     protect_plan_output,
     stabilize_model_content,
@@ -362,6 +364,7 @@ class CognitionBrain(BrainInterface):
         research_guard_enabled: bool | None = None,
         structured_output_gateway_enabled: bool | None = None,
         llm_format_guard_enabled: bool | None = None,
+        code_exec_timeout_reroute_enabled: bool | None = None,
     ) -> None:
         if isinstance(gateway, OpenAICompatibleLLMAdapter):
             self._gateway: LLMGatewayInterface = LLMGateway(
@@ -374,8 +377,11 @@ class CognitionBrain(BrainInterface):
         self._research_guard_enabled_override: bool | None = research_guard_enabled
         self._structured_output_gateway_enabled_override: bool | None = structured_output_gateway_enabled
         self._llm_format_guard_enabled_override: bool | None = llm_format_guard_enabled
+        self._code_exec_timeout_reroute_enabled_override: bool | None = code_exec_timeout_reroute_enabled
         # V5.5.x: bounded per-operation failure counters (op -> consecutive guarded fallbacks)
         self._guard_failure_counts: dict[str, int] = {}
+        # V5.8: bounded consecutive code-executor timeout streaks (mode -> streak, capped)
+        self._code_exec_timeout_streaks: dict[str, int] = {}
 
     @property
     def output_guard_enabled(self) -> bool:
@@ -431,7 +437,108 @@ class CognitionBrain(BrainInterface):
         """
         return is_codex_output_preflight_enabled()
 
+    @property
+    def code_exec_timeout_reroute_enabled(self) -> bool:
+        """V5.8: bounded code-executor timeout degradation for plan generation (safe ON).
+
+        When enabled, after ``CODE_EXEC_TIMEOUT_REROUTE_THRESHOLD`` (2)
+        consecutive code-executor timeouts recorded via
+        ``record_code_execution_outcome``, the next executable code plan
+        (codex / self_edit / skill_first) is rerouted to a bounded L0
+        brain_research pass when research mode is available, or split into
+        a smaller bounded step (halved timeout + narrowed objective).
+        The streak ledger self-clears at intervention so the degradation
+        stays bounded and self-limiting. Explicit False restores the
+        pre-V5.8 planning behavior exactly.
+        """
+        if self._code_exec_timeout_reroute_enabled_override is not None:
+            return self._code_exec_timeout_reroute_enabled_override
+        return is_code_exec_timeout_reroute_enabled()
+
+    def record_code_execution_outcome(self, execution_mode: str, *, timed_out: bool) -> int:
+        """Record one code-executor run outcome in the bounded timeout-streak ledger.
+
+        Only code-execution modes (codex / self_edit / skill_first) are
+        tracked; a non-timeout outcome resets the streak for that mode. The
+        orchestrator/kernel calls this after each code execution so
+        ``plan()`` can apply the bounded timeout degradation after
+        ``CODE_EXEC_TIMEOUT_REROUTE_THRESHOLD`` consecutive timeouts.
+        Streaks are capped so the ledger stays bounded. Never raises.
+        """
+        mode = str(execution_mode or "").strip().lower()
+        if mode not in CODE_EXECUTION_MODES:
+            return 0
+        if timed_out:
+            streak = min(8, self._code_exec_timeout_streaks.get(mode, 0) + 1)
+        else:
+            streak = 0
+        self._code_exec_timeout_streaks[mode] = streak
+        return streak
+
+    def _apply_code_exec_timeout_reroute(
+        self, plan_obj: ActionPlan, context: CognitiveContext, report: OutputGuardReport
+    ) -> ActionPlan:
+        """Bounded timeout degradation for one planned code-execution task (never raises).
+
+        Applies the deterministic policy from
+        ``classify_code_exec_timeout_reroute``: with
+        ``CODE_EXEC_TIMEOUT_REROUTE_THRESHOLD`` (2) consecutive
+        code-executor timeouts on record, an executable code plan is
+        rerouted to a bounded L0 brain_research pass (when
+        ``context.brain_research_enabled``) or split into a smaller bounded
+        step (halved timeout + narrowed objective). The streak ledger is
+        cleared at intervention time so the degradation is self-limiting.
+        Flag off, non-code mode, or a no-op plan (``should_execute=False``)
+        passes through completely unchanged.
+        """
+        try:
+            if not self.code_exec_timeout_reroute_enabled or not plan_obj.should_execute:
+                return plan_obj
+            mode = str(plan_obj.execution_mode or "").strip().lower()
+            if mode not in CODE_EXECUTION_MODES:
+                return plan_obj
+            streak = max(0, int(self._code_exec_timeout_streaks.get(mode, 0)))
+            decision = classify_code_exec_timeout_reroute(
+                streak,
+                plan_obj.model_dump(mode="json"),
+                research_available=bool(context.brain_research_enabled),
+            )
+            if not decision.rerouted:
+                return plan_obj
+            self._code_exec_timeout_streaks[mode] = 0
+            report.verdict = decision.reason_code
+            update: dict[str, Any] = {"output_guard": decision.reason_code}
+            if decision.mode == "research":
+                original_objective = " ".join(str(plan_obj.objective or "").split())
+                if len(original_objective) > 200:
+                    original_objective = original_objective[:200].rstrip() + "…"
+                update.update(
+                    {
+                        "execution_mode": "brain_research",
+                        "assigned_agent": "brain_research",
+                        "permission_level": PermissionLevel.L0.value,
+                        "timeout_seconds": decision.new_timeout_seconds or 120,
+                        "objective": (
+                            f"（超时降级）连续 {streak} 次代码执行超时，本轮降级为有界只读调研：{original_objective}"
+                        ),
+                        "skill_invocation": None,
+                        "self_edit_spec": None,
+                        "skill_refactor_target": None,
+                    }
+                )
+            else:
+                update.update(
+                    {
+                        "timeout_seconds": decision.new_timeout_seconds or plan_obj.timeout_seconds,
+                        "objective": decision.new_objective or plan_obj.objective,
+                    }
+                )
+            return plan_obj.model_copy(update=update)
+        except Exception:
+            return plan_obj
+
     def _guard_fail_closed_armed(self, operation: str) -> int:
+
         """Consecutive-failure count for one operation; >= max_consecutive_failures
         means the next generation must fail closed WITHOUT any LLM call."""
         consecutive = self._guard_failure_counts.get(operation, 0)
@@ -1407,6 +1514,7 @@ class CognitionBrain(BrainInterface):
             else:
                 plan_obj = protect_plan_output(candidate, goal_title=goal_title, report=report)
                 plan_obj = _budget_capped_plan_timeout(plan_obj, context.budget_remaining)
+            plan_obj = self._apply_code_exec_timeout_reroute(plan_obj, context, report)
             report.consecutive_failures = self._record_guard_outcome(
                 "plan", plan_obj.output_guard in _GUARD_FAILURE_VERDICTS
             )

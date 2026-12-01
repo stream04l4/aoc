@@ -15,7 +15,7 @@ import os
 import math
 import re
 from datetime import datetime
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -43,7 +43,7 @@ from app.cognition.output_contract_precheck import (
     precheck_text,
 )
 from app.core.enums import PermissionLevel
-from app.drives.arbitration import derive_code_execution_timeout
+from app.drives.arbitration import CODE_EXECUTION_MODES, derive_code_execution_timeout
 from app.governance.interfaces import BudgetStatus, PolicyVerdict
 from app.orchestration.orchestrator import compute_plan_hash
 from app.perception.interfaces import utcnow
@@ -1711,4 +1711,160 @@ def classify_codex_output(
             reason=CODEX_PREFLIGHT_REASON_UNCLOSED_JSON,
             raw_chars=raw_chars,
             notes=[f"codex-output preflight internal error, classified as unclosed_json: {exc}"],
+        )
+
+# ---------------------------------------------------------------------------
+# Code-Executor Timeout Reroute (V5.8, self_edit:689be48b5a)
+#
+# Deterministic, JSON-safe policy for plan-level timeout degradation of code
+# execution: once the brain has been told the code executor timed out
+# N consecutive times (default 2, via
+# ``CognitionBrain.record_code_execution_outcome``), the next planned
+# code-execution task is either (a) rerouted to a bounded L0 brain_research
+# pass when research mode is available, or (b) split into a smaller bounded
+# step (halved timeout + narrowed objective) when it is not. Pure functions:
+# never raises whatever the input; the streak ledger is cleared by the
+# caller at intervention time so degradation is bounded and self-limiting.
+# ---------------------------------------------------------------------------
+
+CODE_EXEC_TIMEOUT_REROUTE_ENV = "AOC_CODE_EXEC_TIMEOUT_REROUTE"
+CODE_EXEC_TIMEOUT_REROUTE_VERSION = "v1"
+
+# Two consecutive code-executor timeouts trigger one bounded intervention.
+CODE_EXEC_TIMEOUT_REROUTE_THRESHOLD = 2
+
+CODE_EXEC_REROUTE_NONE = "CODE_EXEC_TIMEOUT_REROUTE_NONE"
+CODE_EXEC_REROUTE_RESEARCH = "CODE_EXEC_TIMEOUT_REROUTE_RESEARCH"
+CODE_EXEC_REROUTE_SPLIT = "CODE_EXEC_TIMEOUT_REROUTE_SPLIT"
+
+# Bounded fallback windows (seconds).
+CODE_EXEC_RESEARCH_TIMEOUT_SECONDS = 120
+CODE_EXEC_SPLIT_MIN_TIMEOUT_SECONDS = 60
+
+_FALSY_FLAGS = {"0", "false", "no", "off"}
+
+
+def is_code_exec_timeout_reroute_enabled() -> bool:
+    """Feature flag for brain-level code-executor timeout degradation (safe ON).
+
+    Enabled by default: the reroute only fires once the brain's bounded
+    streak ledger has recorded at least ``CODE_EXEC_TIMEOUT_REROUTE_THRESHOLD``
+    consecutive code-executor timeouts, and it only rewrites the plan into a
+    smaller bounded step (research or split). Set
+    ``AOC_CODE_EXEC_TIMEOUT_REROUTE`` to 0/false/no/off to restore the
+    pre-V5.8 planning behavior exactly.
+    """
+    raw = os.environ.get(CODE_EXEC_TIMEOUT_REROUTE_ENV, "").strip().lower()
+    if raw in _TRUTHY_FLAGS:
+        return True
+    if raw in _FALSY_FLAGS:
+        return False
+    return True
+
+
+def bounded_split_objective(objective: str, *, step: int = 1, steps: int = 2, max_chars: int = 400) -> str:
+    """Narrow one task objective into a single bounded sub-step (deterministic, never raises)."""
+    base = " ".join(str(objective or "").split())
+    step = max(1, int(step))
+    steps = max(step, int(steps))
+    prefix = f"BOUNDED STEP {step}/{steps}: "
+    budget = max(40, int(max_chars) - len(prefix))
+    if len(base) > budget:
+        cut = max(1, budget - 1)
+        base = base[:cut].rstrip(" ,;:。；，") + "…"
+    return prefix + base
+
+
+class CodeExecTimeoutReroute(BaseModel):
+    """Bounded reroute decision after consecutive code-executor timeouts."""
+
+    rerouted: bool = False
+    mode: str = "none"  # none | research | split
+    reason_code: str = CODE_EXEC_REROUTE_NONE
+    consecutive_timeouts: int = 0
+    threshold: int = CODE_EXEC_TIMEOUT_REROUTE_THRESHOLD
+    new_execution_mode: str | None = None
+    new_assigned_agent: str | None = None
+    new_permission_level: str | None = None
+    new_timeout_seconds: int | None = None
+    new_objective: str | None = None
+    notes: list[str] = Field(default_factory=list)
+
+
+def classify_code_exec_timeout_reroute(
+    consecutive_timeouts: int | None,
+    plan: Mapping[str, Any] | None,
+    *,
+    research_available: bool = False,
+    threshold: int = CODE_EXEC_TIMEOUT_REROUTE_THRESHOLD,
+) -> CodeExecTimeoutReroute:
+    """Deterministic timeout-degradation policy for one planned code task (never raises).
+
+    Rules (first match wins):
+      - streak below ``threshold`` (default 2) -> no reroute;
+      - plan is not an executable code-execution mode (codex / self_edit /
+        skill_first) -> no reroute (brain_research and no-op plans are
+        already bounded);
+      - streak >= threshold with ``research_available=True`` -> reroute to a
+        bounded L0 ``brain_research`` pass with a fixed short timeout;
+      - streak >= threshold otherwise -> split: keep the same execution
+        mode/agent, halve the timeout (floored at
+        ``CODE_EXEC_SPLIT_MIN_TIMEOUT_SECONDS``), and narrow the objective
+        into a single bounded sub-step.
+    """
+    try:
+        streak = max(0, int(consecutive_timeouts or 0))
+        th = max(1, int(threshold))
+        plan_map = dict(plan) if isinstance(plan, Mapping) else {}
+        mode = str(plan_map.get("execution_mode") or "").strip().lower()
+        should_execute = bool(plan_map.get("should_execute", True))
+        base = CodeExecTimeoutReroute(consecutive_timeouts=streak, threshold=th)
+        if streak < th or mode not in CODE_EXECUTION_MODES or not should_execute:
+            return base
+        try:
+            original_timeout = int(plan_map.get("timeout_seconds") or 0)
+        except (TypeError, ValueError):
+            original_timeout = 0
+        if research_available:
+            return base.model_copy(
+                update={
+                    "rerouted": True,
+                    "mode": "research",
+                    "reason_code": CODE_EXEC_REROUTE_RESEARCH,
+                    "new_execution_mode": "brain_research",
+                    "new_assigned_agent": "brain_research",
+                    "new_permission_level": PermissionLevel.L0.value,
+                    "new_timeout_seconds": CODE_EXEC_RESEARCH_TIMEOUT_SECONDS,
+                    "notes": [
+                        f"{streak} consecutive code-executor timeouts (threshold {th}); "
+                        "rerouting to a bounded L0 brain_research pass"
+                    ],
+                }
+            )
+        split_timeout = max(
+            CODE_EXEC_SPLIT_MIN_TIMEOUT_SECONDS,
+            original_timeout // 2 if original_timeout > 0 else CODE_EXEC_SPLIT_MIN_TIMEOUT_SECONDS,
+        )
+        new_objective = bounded_split_objective(str(plan_map.get("objective") or ""))
+        return base.model_copy(
+            update={
+                "rerouted": True,
+                "mode": "split",
+                "reason_code": CODE_EXEC_REROUTE_SPLIT,
+                "new_execution_mode": mode,
+                "new_assigned_agent": str(plan_map.get("assigned_agent") or ""),
+                "new_timeout_seconds": split_timeout,
+                "new_objective": new_objective,
+                "notes": [
+                    f"{streak} consecutive code-executor timeouts (threshold {th}); "
+                    f"splitting into a smaller bounded step (timeout {original_timeout}s -> {split_timeout}s)"
+                ],
+            }
+        )
+    except Exception as exc:  # pragma: no cover - defensive net: policy must never raise
+        return CodeExecTimeoutReroute(
+            rerouted=False,
+            mode="none",
+            reason_code=CODE_EXEC_REROUTE_NONE,
+            notes=[f"code-exec timeout reroute policy internal error, no reroute: {exc}"],
         )
