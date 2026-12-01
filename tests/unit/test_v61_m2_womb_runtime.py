@@ -206,3 +206,29 @@ async def test_v61_m2_womb_crud_and_verifier_start_abort_and_constitutional_reje
         assert len(await repo.list_womb_incubations()) == 1
     finally:
         await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_v61_m2_blank_slate_memory_init_skips_bootstrap_seeding(tmp_path: Path):
+    from app.memory.experience_manager import ExperienceManager
+
+    db = Database(f"sqlite+aiosqlite:///{tmp_path / 'bs_mem_init.db'}")
+    await _init_db(db)
+    try:
+        repo = StateRepository(db)
+        ident = await repo.get_or_create_identity("AOC-womb-gen0-deadbeef", "1.0.0")
+        mgr = ExperienceManager(repo, backend=None)
+
+        # Non-public blank-slate mode keeps memory_index strictly empty and passes BlankSlateVerifier
+        res_blank = await mgr.initialize(ident["id"], "AOC-womb", "blank slate", seed_bootstrap_memory=False)
+        assert res_blank["indexed_count"] == 0
+        rep_blank = await verify_extended_blank_slate(
+            db, instance_key="womb-gen0-deadbeef", expected_schema="aoc_womb_12345678"
+        )
+        assert rep_blank.passed is True
+
+        # Default public mode still seeds bootstrap identity memory
+        res_pub = await mgr.initialize(ident["id"], "AOC-001", "public identity", seed_bootstrap_memory=True)
+        assert res_pub["indexed_count"] == 1
+    finally:
+        await db.dispose()

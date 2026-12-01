@@ -57,7 +57,14 @@ class ExperienceManager:
     def backend_available(self) -> bool:
         return self._available
 
-    async def initialize(self, organism_id: uuid.UUID, organism_name: str, identity_summary: str) -> dict[str, Any]:
+    async def initialize(
+        self,
+        organism_id: uuid.UUID,
+        organism_name: str,
+        identity_summary: str,
+        *,
+        seed_bootstrap_memory: bool = True,
+    ) -> dict[str, Any]:
         """Restore identity from PostgreSQL + Letta (if available)."""
         self._organism_id = organism_id
         self._organism_name = organism_name
@@ -84,17 +91,18 @@ class ExperienceManager:
                 logger.warning("memory.init_degraded", error=str(exc))
                 self._available = False
 
-        # Ensure baseline Identity Memory is indexed locally even if Letta is down
-        await self.remember(
-            MemoryItem(
-                memory_type=MemoryType.IDENTITY.value,
-                title=f"Organism Identity: {organism_name}",
-                content=identity_summary,
-                source="system.bootstrap",
-                importance=1.0,
-                tags=["identity", "bootstrap"],
+        # Ensure baseline Identity Memory is indexed locally on primary (`public`) instances
+        if seed_bootstrap_memory:
+            await self.remember(
+                MemoryItem(
+                    memory_type=MemoryType.IDENTITY.value,
+                    title=f"Organism Identity: {organism_name}",
+                    content=identity_summary,
+                    source="system.bootstrap",
+                    importance=1.0,
+                    tags=["identity", "bootstrap"],
+                )
             )
-        )
         indexed = await self.repo.list_memory_index(limit=200)
         restored["indexed_count"] = len(indexed)
         return restored

@@ -308,6 +308,7 @@ class AutonomousLoop:
                 "a minimal autonomous digital organism governed by survival, reproduction (virtual capability building), "
                 "and curiosity drives within L0-L1 safety boundaries."
             ),
+            seed_bootstrap_memory=(self.settings.database.schema_name == "public"),
         )
         await self.lifecycle.sync_from_db()
         if self.lifecycle.state == LifecycleState.STOPPED:
