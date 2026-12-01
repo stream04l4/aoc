@@ -51,6 +51,8 @@ from app.storage.models import (
     SkillInvocationRow,
     SkillRegistryRow,
     SkillValidationResultRow,
+    SleepConsolidationRunRow,
+    StrategicGoalRow,
     SystemConfig,
     TaskLifecycleEvent,
     WorldEventRow,
@@ -551,6 +553,8 @@ class StateRepository:
             "cooldown_until": g.cooldown_until,
             "predicted_ig": g.predicted_ig,
             "verified_ig": g.verified_ig,
+            "strategic_goal_key": g.strategic_goal_key,
+            "priority_tier": g.priority_tier,
             "created_at": g.created_at,
             "updated_at": g.updated_at,
         }
@@ -2930,6 +2934,168 @@ class StateRepository:
                 }
                 for r in rows
             ]
+
+    # ── V6.0 strategic goals & sleep consolidation ──────────────────────────
+    @staticmethod
+    def _strategic_goal_dict(r: StrategicGoalRow) -> dict[str, Any]:
+        return {
+            "id": str(r.id),
+            "goal_key": r.goal_key,
+            "parent_drive": r.parent_drive,
+            "secondary_drive": r.secondary_drive,
+            "category": r.category,
+            "title": r.title,
+            "description": r.description,
+            "status": r.status,
+            "milestones": list(r.milestones or []),
+            "success_metrics": dict(r.success_metrics or {}),
+            "baseline_metrics": dict(r.baseline_metrics or {}),
+            "latest_metrics": dict(r.latest_metrics or {}),
+            "value_score": float(r.value_score),
+            "value_tier": r.value_tier,
+            "priority_weight": float(r.priority_weight),
+            "cycles_invested": int(r.cycles_invested or 0),
+            "tasks_succeeded": int(r.tasks_succeeded or 0),
+            "tasks_failed": int(r.tasks_failed or 0),
+            "evaluation_history": list(r.evaluation_history or []),
+            "origin": r.origin,
+            "prune_reason": r.prune_reason,
+            "last_evaluated_at": r.last_evaluated_at,
+            "last_progressed_at": r.last_progressed_at,
+            "created_at": r.created_at,
+            "updated_at": r.updated_at,
+        }
+
+    async def upsert_strategic_goal(self, goal_key: str, **fields: Any) -> dict[str, Any]:
+        preserve = {"last_evaluated_at", "last_progressed_at", "created_at", "updated_at"}
+        clean = {k: (v if k in preserve else _jsonable(v)) for k, v in fields.items()}
+        async with self.db.session() as s:
+            existing = (
+                await s.execute(select(StrategicGoalRow).where(StrategicGoalRow.goal_key == goal_key))
+            ).scalar_one_or_none()
+            if existing is None:
+                row = StrategicGoalRow(goal_key=goal_key, **clean)
+                s.add(row)
+                await s.flush()
+                return self._strategic_goal_dict(row)
+            for k, v in clean.items():
+                if hasattr(existing, k):
+                    setattr(existing, k, v)
+            existing.updated_at = utcnow()
+            await s.flush()
+            return self._strategic_goal_dict(existing)
+
+    async def get_strategic_goal(self, goal_key: str) -> dict[str, Any] | None:
+        async with self.db.session() as s:
+            row = (
+                await s.execute(select(StrategicGoalRow).where(StrategicGoalRow.goal_key == goal_key))
+            ).scalar_one_or_none()
+            return self._strategic_goal_dict(row) if row else None
+
+    async def list_strategic_goals(
+        self,
+        *,
+        statuses: list[str] | tuple[str, ...] | None = None,
+        parent_drive: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        async with self.db.session() as s:
+            q = select(StrategicGoalRow)
+            if statuses:
+                q = q.where(StrategicGoalRow.status.in_(list(statuses)))
+            if parent_drive:
+                q = q.where(StrategicGoalRow.parent_drive == parent_drive)
+            rows = (
+                await s.execute(q.order_by(StrategicGoalRow.updated_at.desc()).limit(limit))
+            ).scalars().all()
+            return [self._strategic_goal_dict(r) for r in rows]
+
+    async def update_strategic_goal(self, goal_key: str, **fields: Any) -> dict[str, Any] | None:
+        preserve = {"last_evaluated_at", "last_progressed_at", "updated_at"}
+        clean = {k: (v if k in preserve else _jsonable(v)) for k, v in fields.items()}
+        clean.setdefault("updated_at", utcnow())
+        async with self.db.session() as s:
+            row = (
+                await s.execute(select(StrategicGoalRow).where(StrategicGoalRow.goal_key == goal_key))
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            for k, v in clean.items():
+                if hasattr(row, k):
+                    setattr(row, k, v)
+            await s.flush()
+            return self._strategic_goal_dict(row)
+
+    async def list_goals_for_strategic(self, strategic_goal_key: str, limit: int = 30) -> list[dict]:
+        async with self.db.session() as s:
+            rows = (
+                await s.execute(
+                    select(ActiveGoal)
+                    .where(ActiveGoal.strategic_goal_key == strategic_goal_key)
+                    .order_by(ActiveGoal.created_at.desc())
+                    .limit(limit)
+                )
+            ).scalars().all()
+            return [self._goal_dict(g) for g in rows]
+
+    @staticmethod
+    def _sleep_run_dict(r: SleepConsolidationRunRow) -> dict[str, Any]:
+        return {
+            "id": str(r.id),
+            "run_key": r.run_key,
+            "trigger_reason": r.trigger_reason,
+            "status": r.status,
+            "preempted_by_tier": r.preempted_by_tier,
+            "memories_compacted": int(r.memories_compacted or 0),
+            "skills_tidied": int(r.skills_tidied or 0),
+            "goals_evaluated": int(r.goals_evaluated or 0),
+            "goals_pruned": int(r.goals_pruned or 0),
+            "bytes_reclaimed": int(r.bytes_reclaimed or 0),
+            "duration_seconds": float(r.duration_seconds or 0.0),
+            "summary": dict(r.summary or {}),
+            "started_at": r.started_at,
+            "ended_at": r.ended_at,
+        }
+
+    async def create_sleep_run(self, *, run_key: str, trigger_reason: str, started_at: datetime | None = None) -> dict[str, Any]:
+        async with self.db.session() as s:
+            row = SleepConsolidationRunRow(
+                run_key=run_key,
+                trigger_reason=trigger_reason,
+                status="RUNNING",
+                started_at=started_at or utcnow(),
+            )
+            s.add(row)
+            await s.flush()
+            return self._sleep_run_dict(row)
+
+    async def update_sleep_run(self, run_id: uuid.UUID, **fields: Any) -> dict[str, Any] | None:
+        preserve = {"started_at", "ended_at"}
+        clean = {k: (v if k in preserve else _jsonable(v)) for k, v in fields.items()}
+        async with self.db.session() as s:
+            row = await s.get(SleepConsolidationRunRow, run_id)
+            if row is None:
+                return None
+            for k, v in clean.items():
+                if hasattr(row, k):
+                    setattr(row, k, v)
+            await s.flush()
+            return self._sleep_run_dict(row)
+
+    async def list_sleep_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        async with self.db.session() as s:
+            rows = (
+                await s.execute(
+                    select(SleepConsolidationRunRow)
+                    .order_by(SleepConsolidationRunRow.started_at.desc())
+                    .limit(limit)
+                )
+            ).scalars().all()
+            return [self._sleep_run_dict(r) for r in rows]
+
+    async def get_latest_sleep_run(self) -> dict[str, Any] | None:
+        rows = await self.list_sleep_runs(limit=1)
+        return rows[0] if rows else None
 
 
 def day_start(now: datetime | None = None) -> datetime:

@@ -218,6 +218,9 @@ class ActiveGoal(Base):
     cooldown_until: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     predicted_ig: Mapped[float | None] = mapped_column(Float, nullable=True)
     verified_ig: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # V6.0: strategic goal linkage and 5-tier priority tracking
+    strategic_goal_key: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
+    priority_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TS, default=_now)
     updated_at: Mapped[datetime] = mapped_column(TS, default=_now, onupdate=_now)
 
@@ -850,3 +853,58 @@ class LineageRecordRow(Base):
     drive_metric_changes: Mapped[dict] = mapped_column(JsonType, default=dict)
     lesson_summary: Mapped[dict] = mapped_column(JsonType, default=dict)  # enforced < 5KB
     created_at: Mapped[datetime] = mapped_column(TS, default=_now)
+
+
+# ── V6.0 strategic goals & sleep consolidation (per-schema) ─────────────────
+class StrategicGoalRow(Base):
+    __tablename__ = "strategic_goals"
+    __table_args__ = (
+        Index("ix_strategic_goals_status_drive", "status", "parent_drive"),
+        Index("ix_strategic_goals_value", "status", "value_score"),
+    )
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    goal_key: Mapped[str] = mapped_column(String(96), unique=True)
+    parent_drive: Mapped[str] = mapped_column(String(32))
+    secondary_drive: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    category: Mapped[str] = mapped_column(String(48))
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(24), default="ACTIVE")
+    milestones: Mapped[list] = mapped_column(JsonType, default=list)
+    success_metrics: Mapped[dict] = mapped_column(JsonType, default=dict)
+    baseline_metrics: Mapped[dict] = mapped_column(JsonType, default=dict)
+    latest_metrics: Mapped[dict] = mapped_column(JsonType, default=dict)
+    value_score: Mapped[float] = mapped_column(Float, default=0.5)
+    value_tier: Mapped[str] = mapped_column(String(24), default="NEUTRAL")
+    priority_weight: Mapped[float] = mapped_column(Float, default=1.0)
+    cycles_invested: Mapped[int] = mapped_column(Integer, default=0)
+    tasks_succeeded: Mapped[int] = mapped_column(Integer, default=0)
+    tasks_failed: Mapped[int] = mapped_column(Integer, default=0)
+    evaluation_history: Mapped[list] = mapped_column(JsonType, default=list)
+    origin: Mapped[str] = mapped_column(String(48), default="meta_reflection")
+    prune_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_evaluated_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    last_progressed_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TS, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(TS, default=_now, onupdate=_now)
+
+
+class SleepConsolidationRunRow(Base):
+    __tablename__ = "sleep_consolidation_runs"
+    __table_args__ = (
+        Index("ix_sleep_runs_started", "started_at"),
+    )
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    run_key: Mapped[str] = mapped_column(String(64), unique=True)
+    trigger_reason: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(24), default="RUNNING")
+    preempted_by_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    memories_compacted: Mapped[int] = mapped_column(Integer, default=0)
+    skills_tidied: Mapped[int] = mapped_column(Integer, default=0)
+    goals_evaluated: Mapped[int] = mapped_column(Integer, default=0)
+    goals_pruned: Mapped[int] = mapped_column(Integer, default=0)
+    bytes_reclaimed: Mapped[int] = mapped_column(Integer, default=0)
+    duration_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    summary: Mapped[dict] = mapped_column(JsonType, default=dict)
+    started_at: Mapped[datetime] = mapped_column(TS, default=_now)
+    ended_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)

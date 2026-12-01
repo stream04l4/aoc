@@ -67,12 +67,16 @@ class HumanBridge:
         cooldown_minutes: int = 120,
         topic_dedup_hours: float = 24.0,
         l2_bridge: Any = None,
+        quiet_daily_digest_enabled: bool = False,
+        quiet_digest_window_hours: float = 24.0,
     ) -> None:
         self.repo = repo
         self.enabled = bool(enabled)
         self.cooldown_minutes = max(1, int(cooldown_minutes))
         self.topic_dedup_hours = max(0.25, float(topic_dedup_hours))
         self.l2_bridge = l2_bridge
+        self.quiet_daily_digest_enabled = bool(quiet_daily_digest_enabled)
+        self.quiet_digest_window_hours = max(1.0, float(quiet_digest_window_hours))
 
     @staticmethod
     def _slugify(topic_key: str, title: str) -> str:
@@ -181,6 +185,55 @@ class HumanBridge:
         if isinstance(extra_metadata, dict) and extra_metadata:
             card_value["meta"] = dict(extra_metadata)
 
+        digest_pending: list[dict[str, Any]] = []
+        digest_active = bool(
+            self.quiet_daily_digest_enabled and not force and norm_kind == "milestone_report"
+        )
+        if digest_active:
+            d_rows = await self.repo.list_world_items(kind="human_digest_state")
+            d_row = next((r for r in d_rows if r.get("key") == "milestone_report"), None)
+            d_val = dict(d_row.get("value") or {}) if (d_row and isinstance(d_row.get("value"), dict)) else {}
+            last_sent_dt = _parse_iso_utc(d_val.get("last_sent_at"))
+            digest_pending = [dict(x) for x in (d_val.get("pending_items") or []) if isinstance(x, dict)]
+            if last_sent_dt is not None:
+                elapsed_h = (now - last_sent_dt).total_seconds() / 3600.0
+                if elapsed_h < self.quiet_digest_window_hours:
+                    digest_pending.append(
+                        {
+                            "topic_key": slug,
+                            "title": clean_title[:120],
+                            "message": clean_msg[:280],
+                            "ts": now.isoformat(),
+                        }
+                    )
+                    await self.repo.upsert_world_item(
+                        kind="human_digest_state",
+                        key="milestone_report",
+                        value={
+                            "last_sent_at": last_sent_dt.isoformat(),
+                            "pending_items": digest_pending[-20:],
+                        },
+                        status="active",
+                        source="human_bridge:digest",
+                    )
+                    await self.repo.log_event(
+                        "human_bridge.outreach_deferred_digest",
+                        message=f"Collapsed milestone_report '{clean_title}' into 24h quiet daily digest",
+                        payload={"kind": norm_kind, "topic_key": slug, "buffered_count": len(digest_pending)},
+                        cycle_id=cycle_id,
+                    )
+                    return {
+                        "sent": False,
+                        "reason": "quiet_daily_digest_collapsed",
+                        "kind": norm_kind,
+                        "topic_key": slug,
+                        "deferred_to_digest": True,
+                    }
+            if digest_pending:
+                digest_lines = [f"- {it.get('title', 'Milestone')}: {str(it.get('message') or '')[:100]}" for it in digest_pending[-6:]]
+                clean_msg = f"{clean_msg}\n\n[过去24h汇总补充({len(digest_pending)}项)]\n" + "\n".join(digest_lines)
+                card_value["message"] = clean_msg[:1500]
+
         await self.repo.upsert_world_item(
             kind="human_outreach_card",
             key=card_id,
@@ -225,6 +278,14 @@ class HumanBridge:
             payload={"kind": norm_kind, "topic_key": slug, "card_id": card_id},
             cycle_id=cycle_id,
         )
+        if digest_active:
+            await self.repo.upsert_world_item(
+                kind="human_digest_state",
+                key="milestone_report",
+                value={"last_sent_at": now.isoformat(), "pending_items": []},
+                status="active",
+                source="human_bridge:digest",
+            )
         return {
             "sent": True,
             "kind": norm_kind,

@@ -158,6 +158,11 @@ class AutonomousLoop:
         telegram_notifier: Any = None,
         meta_reflection_manager: Any = None,
         self_edit_manager: Any = None,
+        priority_arbiter: Any = None,
+        strategic_goal_manager: Any = None,
+        value_evaluator: Any = None,
+        risk_assessor: Any = None,
+        sleep_engine: Any = None,
     ) -> None:
         self.organism_id = organism_id
         self.settings = settings
@@ -188,6 +193,11 @@ class AutonomousLoop:
         self.telegram_notifier = telegram_notifier
         self.meta_reflection_manager = meta_reflection_manager
         self.self_edit_manager = self_edit_manager
+        self.priority_arbiter = priority_arbiter
+        self.strategic_goal_manager = strategic_goal_manager
+        self.value_evaluator = value_evaluator
+        self.risk_assessor = risk_assessor
+        self.sleep_engine = sleep_engine
         self._consecutive_idle_cycles: int = 0
         self._low_ig_streak: int = 0
         self._last_prediction_error: float = 0.0
@@ -237,6 +247,9 @@ class AutonomousLoop:
             investigation_manager=investigation_manager,
             world_pipeline=world_pipeline,
             meta_reflection_manager=meta_reflection_manager,
+            strategic_goal_manager=strategic_goal_manager,
+            value_evaluator=value_evaluator,
+            priority_arbiter=priority_arbiter,
         )
         if hasattr(self.finalizer, "register_hook"):
             existing_hooks = getattr(self.finalizer, "_hooks", ())
@@ -359,6 +372,36 @@ class AutonomousLoop:
 
             # Check if an in-flight async task from a prior cycle finished
             await self._poll_existing_inflight(cycle_id)
+
+            # V6.0 M1: Fast-path T-1 Emergency Halt (0 LLM tokens, fails closed)
+            if self.settings.kernel_v3.v6_priority_arbiter_enabled and self.priority_arbiter is not None:
+                halted, halt_state = await self.priority_arbiter.is_halted()
+                if halted:
+                    if not self.lifecycle.is_paused:
+                        try:
+                            await self.lifecycle.pause(
+                                reason=f"T-1 emergency halt ({halt_state.get('reason', 'operator_halt')})"
+                            )
+                        except Exception:
+                            pass
+                    await self.repo.log_decision(
+                        decision_type="priority_arbitration",
+                        selected="T-1",
+                        alternatives=[],
+                        reason=f"T-1 emergency halt active: {halt_state.get('reason', 'operator_halt')}",
+                        payload={"tier": "T-1", "halt_state": halt_state},
+                        cycle_id=cycle_id,
+                    )
+                    outcome = "HALTED"
+                    await self._finalize_cycle(
+                        cycle_id=cycle_id,
+                        outcome=outcome,
+                        pre_drives=prev_drives,
+                        post_drives=prev_drives,
+                        state_changes={**state_changes, "action": "t_minus_1_halt", "halt_state": halt_state},
+                        t0=t0,
+                    )
+                    return await self.repo.get_cycle(cycle_id) or {"cycle_id": str(cycle_id), "outcome": outcome}
 
             # ── 3. PERCEPTION ───────────────────────────────────────────────
             await self.repo.update_cycle(cycle_id, phase="PERCEPTION")
@@ -580,6 +623,137 @@ class AutonomousLoop:
                 )
                 state_changes["social_reflection"] = social_res
 
+            # ── 6.6. V6 PRIORITY ARBITER & SLEEP CONSOLIDATION ──────────────
+            v6_priority_tier: str | None = None
+            v6_directive: dict[str, Any] | None = None
+            v6_strategic_goal: dict[str, Any] | None = None
+            v6_decision: Any = None
+            v6_active_strategic_goals: list[dict[str, Any]] = []
+            kv3_arb = self.settings.kernel_v3
+            if (
+                kv3_arb.v6_priority_arbiter_enabled
+                or kv3_arb.v6_sleep_consolidation_enabled
+                or kv3_arb.v6_strategic_goals_enabled
+            ):
+                inflight_ids = (
+                    list(self.orchestrator.list_inflight_task_ids())
+                    if hasattr(self.orchestrator, "list_inflight_task_ids")
+                    else []
+                )
+                sleep_due: tuple[bool, str] = (False, "disabled")
+                if kv3_arb.v6_sleep_consolidation_enabled and self.sleep_engine is not None:
+                    try:
+                        sleep_due = await self.sleep_engine.should_sleep(
+                            drives_idle=(decision.selected_drive == NO_DRIVE),
+                            has_inflight=bool(inflight_ids),
+                            now=now,
+                        )
+                    except Exception as exc:
+                        logger.warning("cycle.v6_sleep_check_degraded", error=str(exc))
+                if kv3_arb.v6_strategic_goals_enabled and self.strategic_goal_manager is not None:
+                    try:
+                        v6_active_strategic_goals = await self.strategic_goal_manager.list_active(
+                            limit=kv3_arb.v6_max_active_strategic_goals
+                        )
+                    except Exception as exc:
+                        logger.warning("cycle.v6_strategic_goals_load_degraded", error=str(exc))
+
+                recent_t2_ratio = 0.0
+                if v6_active_strategic_goals:
+                    try:
+                        recent_12 = await self.repo.list_goals(limit=12)
+                        non_t1 = [g for g in recent_12 if g.get("priority_tier") != "T1"]
+                        if non_t1:
+                            recent_t2_ratio = sum(1 for g in non_t1 if g.get("strategic_goal_key")) / float(len(non_t1))
+                    except Exception:
+                        recent_t2_ratio = 0.0
+
+                if self.priority_arbiter is not None:
+                    v6_decision = await self.priority_arbiter.arbitrate(
+                        drive_states=pre_drives,
+                        drive_decision=decision,
+                        active_strategic_goals=v6_active_strategic_goals,
+                        recent_t2_strategic_ratio=recent_t2_ratio,
+                        has_inflight_tasks=bool(inflight_ids),
+                        sleep_due=sleep_due,
+                        now=now,
+                    )
+                    state_changes["v6_priority"] = {
+                        "tier": v6_decision.tier,
+                        "t2_mode": v6_decision.t2_mode,
+                        "selected_drive": v6_decision.selected_drive,
+                        "strategic_goal_key": (v6_decision.strategic_goal or {}).get("goal_key"),
+                        "directive_key": (v6_decision.directive or {}).get("directive_key"),
+                    }
+                    await self.repo.log_decision(
+                        decision_type="priority_arbitration",
+                        selected=v6_decision.tier,
+                        alternatives=[],
+                        reason=v6_decision.reason,
+                        payload=state_changes["v6_priority"],
+                        cycle_id=cycle_id,
+                    )
+                    if v6_decision.tier == "T-1":
+                        outcome = "HALTED"
+                        await self._finalize_cycle(
+                            cycle_id=cycle_id,
+                            outcome=outcome,
+                            pre_drives=pre_drives,
+                            post_drives=pre_drives,
+                            state_changes={**state_changes, "action": "t_minus_1_halt", "halt_state": v6_decision.halt_state},
+                            t0=t0,
+                        )
+                        return await self.repo.get_cycle(cycle_id) or {"cycle_id": str(cycle_id), "outcome": outcome}
+                    if v6_decision.tier == "SLEEP" and self.sleep_engine is not None:
+                        await self.lifecycle.transition(LifecycleState.SLEEPING, reason=v6_decision.reason, cycle_id=cycle_id)
+
+                        async def _sleep_preempt() -> str | None:
+                            if self.priority_arbiter is not None:
+                                h, _ = await self.priority_arbiter.is_halted()
+                                if h:
+                                    return "T-1"
+                                if await self.priority_arbiter.list_open_directives(limit=1):
+                                    return "T1"
+                            return None
+
+                        cur_sleep_metrics = {
+                            f"{dt}_satisfaction": getattr(st, "satisfaction", 0.5)
+                            for dt, st in pre_drives.items()
+                        }
+                        sleep_res = await self.sleep_engine.run_sleep_cycle(
+                            trigger_reason=v6_decision.sleep_trigger_reason or "drives_satisfied",
+                            current_metrics=cur_sleep_metrics,
+                            preempt_check_fn=_sleep_preempt,
+                            now=now,
+                        )
+                        if not self.lifecycle.is_paused and sleep_res.get("preempted_by_tier") != "T-1":
+                            await self.lifecycle.transition(
+                                LifecycleState.IDLE,
+                                reason=f"Sleep consolidation finished ({sleep_res.get('status')})",
+                                cycle_id=cycle_id,
+                            )
+                        outcome = "SLEEP_CONSOLIDATED"
+                        await self._finalize_cycle(
+                            cycle_id=cycle_id,
+                            outcome=outcome,
+                            pre_drives=pre_drives,
+                            post_drives=pre_drives,
+                            state_changes={**state_changes, "action": "sleep_consolidation", "sleep_run": sleep_res},
+                            t0=t0,
+                        )
+                        return await self.repo.get_cycle(cycle_id) or {"cycle_id": str(cycle_id), "outcome": outcome}
+
+                    v6_priority_tier = v6_decision.tier
+                    v6_directive = v6_decision.directive
+                    v6_strategic_goal = v6_decision.strategic_goal
+                    if v6_decision.selected_drive != decision.selected_drive:
+                        decision = decision.model_copy(
+                            update={
+                                "selected_drive": v6_decision.selected_drive,
+                                "reason": f"{decision.reason} | {v6_decision.reason}"[:400],
+                            }
+                        )
+
             # IDLE check (Scenario D: never force a task when all drives are satisfied)
             if decision.selected_drive == NO_DRIVE:
                 self._consecutive_idle_cycles += 1
@@ -754,6 +928,44 @@ class AutonomousLoop:
                 except Exception as exc:
                     logger.warning("cycle.self_edits_load_degraded", cycle_id=str(cycle_id), error=str(exc))
 
+            v6_brain_sgs: list[dict[str, Any]] = []
+            v6_sel_sg_ctx: dict[str, Any] | None = None
+            v6_open_ideas: list[dict[str, Any]] = []
+            if kv3.v6_strategic_goals_enabled and self.strategic_goal_manager is not None:
+                try:
+                    from app.cognition.context_compactor import compact_strategic_goals
+
+                    raw_sgs = await self.strategic_goal_manager.build_context_for_brain(
+                        limit=kv3.v6_max_active_strategic_goals
+                    )
+                    v6_brain_sgs = compact_strategic_goals(raw_sgs, max_items=4)
+                    if isinstance(v6_strategic_goal, dict) and v6_strategic_goal.get("goal_key"):
+                        v6_sel_sg_ctx = next(
+                            (g for g in v6_brain_sgs if g.get("goal_key") == v6_strategic_goal["goal_key"]),
+                            None,
+                        )
+                        if v6_sel_sg_ctx is None:
+                            ms = [m for m in (v6_strategic_goal.get("milestones") or []) if isinstance(m, dict)]
+                            next_m = next((m for m in ms if m.get("status") != "done"), None)
+                            v6_sel_sg_ctx = {
+                                "goal_key": v6_strategic_goal["goal_key"],
+                                "title": v6_strategic_goal.get("title"),
+                                "category": v6_strategic_goal.get("category"),
+                                "parent_drive": v6_strategic_goal.get("parent_drive"),
+                                "next_milestone": (
+                                    {"milestone_key": next_m.get("milestone_key"), "title": next_m.get("title")}
+                                    if next_m
+                                    else None
+                                ),
+                            }
+                except Exception as exc:
+                    logger.warning("cycle.v6_brain_sgs_degraded", cycle_id=str(cycle_id), error=str(exc))
+            if kv3.v6_priority_arbiter_enabled and self.priority_arbiter is not None:
+                try:
+                    v6_open_ideas = await self.priority_arbiter.list_open_ideas(limit=5)
+                except Exception as exc:
+                    logger.warning("cycle.v6_ideas_load_degraded", cycle_id=str(cycle_id), error=str(exc))
+
             cog_ctx = CognitiveContext(
                 observation=pre_obs,
                 drives=list(pre_drives.values()),
@@ -783,6 +995,11 @@ class AutonomousLoop:
                 self_edit_enabled=bool(kv3.self_edit_enabled and self.self_edit_manager is not None),
                 self_edit_policy_mode=str(kv3.self_edit_policy_mode or "strict"),
                 pending_self_edits=pending_self_edits,
+                priority_tier=v6_priority_tier,
+                strategic_goals=v6_brain_sgs,
+                selected_strategic_goal=v6_sel_sg_ctx,
+                active_directives=[v6_directive] if isinstance(v6_directive, dict) else [],
+                active_ideas=v6_open_ideas,
                 budget_remaining=budget.model_dump(mode="json"),
                 active_goals=await self.repo.list_goals(statuses=[GoalStatus.ACTIVE.value], limit=5),
             )
@@ -1117,6 +1334,68 @@ class AutonomousLoop:
                 elif isinstance(goal_proposal.related_key, str) and goal_proposal.related_key.strip().lower().startswith("inv:"):
                     expected_outcome_payload["investigation_thread_key"] = goal_proposal.related_key.strip().lower()
 
+            if (
+                kv3.v6_priority_arbiter_enabled
+                and self.priority_arbiter is not None
+                and getattr(goal_proposal, "adopted_idea_key", None)
+            ):
+                try:
+                    await self.priority_arbiter.consume_idea(
+                        str(goal_proposal.adopted_idea_key),
+                        status="adopted",
+                        now=now,
+                    )
+                except Exception as exc:
+                    logger.warning("cycle.v6_idea_consume_degraded", error=str(exc))
+
+            if (
+                kv3.v6_strategic_goals_enabled
+                and self.strategic_goal_manager is not None
+                and isinstance(getattr(goal_proposal, "strategic_goal_proposal", None), dict)
+            ):
+                sg_prop = dict(goal_proposal.strategic_goal_proposal or {})
+                if str(sg_prop.get("title") or "").strip():
+                    try:
+                        sg_prop.setdefault("parent_drive", decision.selected_drive)
+                        sg_create_res = await self.strategic_goal_manager.propose_or_activate(
+                            sg_prop,
+                            baseline_metrics={
+                                f"{dt}_satisfaction": getattr(st, "satisfaction", 0.5)
+                                for dt, st in pre_drives.items()
+                            },
+                            origin="goal_generation",
+                            allow_replace_lowest=False,
+                            now=now,
+                        )
+                        state_changes["v6_strategic_goal_created"] = sg_create_res
+                    except Exception as exc:
+                        logger.warning("cycle.v6_strategic_goal_propose_degraded", error=str(exc))
+
+            eff_sg_key = (
+                str(goal_proposal.strategic_goal_key).strip()
+                if getattr(goal_proposal, "strategic_goal_key", None)
+                else (
+                    str(v6_strategic_goal.get("goal_key"))
+                    if (
+                        v6_decision is not None
+                        and getattr(v6_decision, "t2_mode", "") == "strategic_goal"
+                        and isinstance(v6_strategic_goal, dict)
+                        and v6_strategic_goal.get("goal_key")
+                    )
+                    else None
+                )
+            )
+            eff_priority_tier = v6_priority_tier or (
+                str(goal_proposal.priority_tier).strip()
+                if getattr(goal_proposal, "priority_tier", None)
+                else None
+            )
+            if isinstance(v6_directive, dict) and v6_directive.get("directive_key"):
+                expected_outcome_payload["directive_key"] = v6_directive["directive_key"]
+                eff_priority_tier = "T1"
+            if eff_sg_key:
+                expected_outcome_payload["strategic_goal_key"] = eff_sg_key
+
             goal_id = await self.repo.create_goal(
                 self.organism_id,
                 cycle_id,
@@ -1129,6 +1408,8 @@ class AutonomousLoop:
                 status=GoalStatus.ACTIVE.value,
                 goal_fingerprint=goal_fp,
                 predicted_ig=round(float(goal_proposal.predicted_ig or 0.0), 4),
+                strategic_goal_key=eff_sg_key,
+                priority_tier=eff_priority_tier,
             )
 
             # ── 8. COGNITIVE PLANNING ───────────────────────────────────────
@@ -1240,6 +1521,42 @@ class AutonomousLoop:
                 plan = plan.model_copy(update=se_updates)
             is_brain_research = bool(kv3.brain_research_enabled) and plan_wants_brain
             verdict = await self.governance.validate_plan(plan, decision.selected_drive)
+            if kv3.v6_self_risk_approval_enabled and self.risk_assessor is not None:
+                risk_res = await self.risk_assessor.assess_plan(plan, drive_type=decision.selected_drive)
+                state_changes["v6_risk_assessment"] = risk_res.model_dump(mode="json")
+                if not risk_res.allowed:
+                    if risk_res.decision == "REDLINE_BLOCKED":
+                        verdict = verdict.model_copy(
+                            update={
+                                "allowed": False,
+                                "requires_approval": False,
+                                "reason": risk_res.rationale,
+                                "violations": list(verdict.violations or []) + list(risk_res.redline_hits),
+                            }
+                        )
+                    elif verdict.allowed:
+                        verdict = verdict.model_copy(
+                            update={
+                                "allowed": False,
+                                "requires_approval": True,
+                                "reason": risk_res.rationale,
+                            }
+                        )
+                elif risk_res.decision == "AUTO_APPROVED":
+                    if (
+                        not verdict.allowed
+                        and verdict.requires_approval
+                        and verdict.effective_level
+                        in {PermissionLevel.L0.value, PermissionLevel.L1.value, PermissionLevel.L2.value}
+                        and not any("constitution" in str(v).lower() for v in (verdict.violations or []))
+                    ):
+                        verdict = verdict.model_copy(
+                            update={
+                                "allowed": True,
+                                "requires_approval": False,
+                                "reason": f"{verdict.reason} | {risk_res.rationale}",
+                            }
+                        )
             plan_hash = compute_plan_hash(plan)
 
             recent_hashes = (

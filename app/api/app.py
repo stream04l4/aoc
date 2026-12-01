@@ -114,6 +114,39 @@ class CandidateVerifyApiRequest(BaseModel):
     seed_topic: bool = True
 
 
+class HaltApiRequest(BaseModel):
+    reason: str = "operator_halt"
+    operator: str = "api"
+    cancel_inflight: bool = True
+
+
+class ResumeApiRequest(BaseModel):
+    reason: str = "operator_resume"
+    operator: str = "api"
+
+
+class DirectiveCreateRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1200)
+    sender: str = "joel"
+    ttl_hours: float | None = Field(default=None, ge=1.0, le=168.0)
+
+
+class IdeaCreateRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1000)
+    sender: str = "joel"
+    domain: str = ""
+
+
+class StrategicGoalActionRequest(BaseModel):
+    action: str = Field(..., min_length=1, max_length=32)
+    reason: str = ""
+    priority_weight: float | None = Field(default=None, ge=0.1, le=2.0)
+
+
+class SleepTriggerRequest(BaseModel):
+    reason: str = "manual_api"
+
+
 def create_app(
     settings: Settings | None = None,
     db: Database | None = None,
@@ -1040,6 +1073,211 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    # ── V6.0: T-1 Kill-Switch, Directives, Ideas, Strategic Goals & Sleep APIs ─
+    @app.post("/v6/control/halt")
+    async def trigger_halt_v6(
+        req: HaltApiRequest = HaltApiRequest(),
+        _: Principal = Depends(require_scope(SCOPE_CONTROL)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        arb = getattr(rt, "priority_arbiter", None)
+        if arb is None:
+            raise HTTPException(status_code=503, detail="V6 priority arbiter is not initialized")
+        res = await arb.trigger_halt(
+            reason=req.reason,
+            operator=req.operator,
+            cancel_inflight=req.cancel_inflight,
+        )
+        return {"ok": True, **res}
+
+    @app.post("/v6/control/resume")
+    async def resume_from_halt_v6(
+        req: ResumeApiRequest = ResumeApiRequest(),
+        _: Principal = Depends(require_scope(SCOPE_CONTROL)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        arb = getattr(rt, "priority_arbiter", None)
+        if arb is None:
+            raise HTTPException(status_code=503, detail="V6 priority arbiter is not initialized")
+        res = await arb.resume_from_halt(reason=req.reason, operator=req.operator)
+        return {"ok": True, **res}
+
+    @app.get("/v6/directives")
+    async def list_directives_v6(
+        limit: int = 20,
+        _: Principal = Depends(require_scope(SCOPE_READ)),
+    ) -> list[dict[str, Any]]:
+        rt = _rt()
+        arb = getattr(rt, "priority_arbiter", None)
+        if arb is not None:
+            return await arb.list_open_directives(limit=min(max(limit, 1), 100))
+        return await rt.repo.list_world_items(kind="human_directive_queue", status="open")
+
+    @app.post("/v6/directives")
+    async def enqueue_directive_v6(
+        req: DirectiveCreateRequest,
+        _: Principal = Depends(require_scope(SCOPE_CONTROL)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        arb = getattr(rt, "priority_arbiter", None)
+        if arb is None:
+            raise HTTPException(status_code=503, detail="V6 priority arbiter is not initialized")
+        try:
+            item = await arb.enqueue_directive(
+                req.text,
+                sender=req.sender,
+                source="api",
+                ttl_hours=req.ttl_hours,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if getattr(rt, "lifecycle", None) is not None and hasattr(rt.lifecycle, "wake"):
+            try:
+                rt.lifecycle.wake(reason=f"API T1 directive from {req.sender}")
+            except Exception:
+                pass
+        return {"ok": True, "directive": item}
+
+    @app.get("/v6/ideas")
+    async def list_ideas_v6(
+        limit: int = 20,
+        _: Principal = Depends(require_scope(SCOPE_READ)),
+    ) -> list[dict[str, Any]]:
+        rt = _rt()
+        arb = getattr(rt, "priority_arbiter", None)
+        if arb is not None:
+            return await arb.list_open_ideas(limit=min(max(limit, 1), 100))
+        return await rt.repo.list_world_items(kind="idea_pool", status="open")
+
+    @app.post("/v6/ideas")
+    async def enqueue_idea_v6(
+        req: IdeaCreateRequest,
+        _: Principal = Depends(require_scope(SCOPE_CONTROL)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        arb = getattr(rt, "priority_arbiter", None)
+        if arb is None:
+            raise HTTPException(status_code=503, detail="V6 priority arbiter is not initialized")
+        try:
+            item = await arb.enqueue_idea(
+                req.text,
+                sender=req.sender,
+                source="api",
+                domain=req.domain,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "idea": item}
+
+    @app.get("/v6/strategic-goals")
+    async def list_strategic_goals_v6(
+        status: str | None = None,
+        limit: int = 50,
+        _: Principal = Depends(require_scope(SCOPE_READ)),
+    ) -> list[dict[str, Any]]:
+        statuses = (status.strip().upper(),) if status and status.strip() else None
+        return await _rt().repo.list_strategic_goals(statuses=statuses, limit=min(max(limit, 1), 200))
+
+    @app.post("/v6/strategic-goals/{goal_key}/action")
+    async def act_on_strategic_goal_v6(
+        goal_key: str,
+        req: StrategicGoalActionRequest,
+        _: Principal = Depends(require_scope(SCOPE_CONTROL)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        mgr = getattr(rt, "strategic_goal_manager", None)
+        if mgr is None:
+            raise HTTPException(status_code=503, detail="V6 strategic goal manager is not initialized")
+        act = req.action.strip().lower()
+        action_status_map = {
+            "pause": "PAUSED",
+            "resume": "ACTIVE",
+            "prune": "PRUNED",
+            "achieve": "ACHIEVED",
+            "boost": "ACTIVE",
+        }
+        target_status = action_status_map.get(act)
+        if target_status is None:
+            raise HTTPException(status_code=422, detail=f"Unsupported strategic goal action '{req.action}'")
+        weight = req.priority_weight
+        if act == "boost" and weight is None:
+            weight = 1.4
+        updated = await mgr.set_status(
+            goal_key,
+            target_status,
+            reason=req.reason or f"operator_api:{act}",
+            priority_weight=weight,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Strategic goal '{goal_key}' not found")
+        return {"ok": True, "goal": updated}
+
+    @app.get("/v6/sleep/runs")
+    async def list_sleep_runs_v6(
+        limit: int = 20,
+        _: Principal = Depends(require_scope(SCOPE_READ)),
+    ) -> list[dict[str, Any]]:
+        return await _rt().repo.list_sleep_runs(limit=min(max(limit, 1), 100))
+
+    @app.post("/v6/sleep/trigger")
+    async def trigger_sleep_v6(
+        req: SleepTriggerRequest = SleepTriggerRequest(),
+        _: Principal = Depends(require_scope(SCOPE_CONTROL)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        eng = getattr(rt, "sleep_engine", None)
+        if eng is None:
+            raise HTTPException(status_code=503, detail="V6 sleep consolidation engine is not initialized")
+        res = await eng.run_sleep_cycle(trigger_reason=req.reason or "manual_api")
+        return {"ok": True, "sleep_run": res}
+
+    @app.get("/v6/observability/overview")
+    async def get_observability_overview_v6(
+        _: Principal = Depends(require_scope(SCOPE_READ)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        kv3 = rt.settings.kernel_v3
+        arb = getattr(rt, "priority_arbiter", None)
+        halted = False
+        halt_state: dict[str, Any] = {}
+        open_directives_cnt = 0
+        open_ideas_cnt = 0
+        if arb is not None:
+            halted, halt_state = await arb.is_halted()
+            open_directives_cnt = len(await arb.list_open_directives(limit=50))
+            open_ideas_cnt = len(await arb.list_open_ideas(limit=50))
+        sg_rows = await rt.repo.list_strategic_goals(limit=50)
+        by_status: dict[str, int] = {}
+        for g in sg_rows:
+            st = str(g.get("status") or "UNKNOWN")
+            by_status[st] = by_status.get(st, 0) + 1
+        active_sgs = [g for g in sg_rows if g.get("status") == "ACTIVE"]
+        latest_sleep = await rt.repo.get_latest_sleep_run()
+        return {
+            "read_only": True,
+            "priority_precedence": ["T-1", "T0", "T1", "SLEEP", "T2"],
+            "flags": {
+                "v6_priority_arbiter_enabled": bool(kv3.v6_priority_arbiter_enabled),
+                "v6_strategic_goals_enabled": bool(kv3.v6_strategic_goals_enabled),
+                "v6_max_active_strategic_goals": int(kv3.v6_max_active_strategic_goals),
+                "v6_strategic_goal_t2_quota_ratio": float(kv3.v6_strategic_goal_t2_quota_ratio),
+                "v6_value_evaluator_enabled": bool(kv3.v6_value_evaluator_enabled),
+                "v6_self_risk_approval_enabled": bool(kv3.v6_self_risk_approval_enabled),
+                "v6_sleep_consolidation_enabled": bool(kv3.v6_sleep_consolidation_enabled),
+                "v6_quiet_daily_digest_enabled": bool(kv3.v6_quiet_daily_digest_enabled),
+            },
+            "halted": halted,
+            "halt_state": halt_state,
+            "open_directives_count": open_directives_cnt,
+            "open_ideas_count": open_ideas_cnt,
+            "strategic_goals_summary": {
+                "total": len(sg_rows),
+                "by_status": by_status,
+                "active": active_sgs,
+            },
+            "latest_sleep_run": latest_sleep,
+        }
 
     # V2.1 AOC Control Center read-only API router (enforces Bearer Token + SCOPE_READ)
     app.include_router(create_control_center_router(_rt))

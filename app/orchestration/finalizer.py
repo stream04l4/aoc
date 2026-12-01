@@ -149,6 +149,9 @@ class TaskFinalizer:
         meta_reflection_manager: Any = None,
         reproduction_quality_scoring_enabled: bool = False,
         self_edit_manager: Any = None,
+        strategic_goal_manager: Any = None,
+        value_evaluator: Any = None,
+        priority_arbiter: Any = None,
     ) -> None:
         self.organism_id = organism_id
         self.repo = repo
@@ -174,6 +177,9 @@ class TaskFinalizer:
         self.meta_reflection_manager = meta_reflection_manager
         self.reproduction_quality_scoring_enabled = bool(reproduction_quality_scoring_enabled)
         self.self_edit_manager = self_edit_manager
+        self.strategic_goal_manager = strategic_goal_manager
+        self.value_evaluator = value_evaluator
+        self.priority_arbiter = priority_arbiter
         self._hooks: list[FinalizedHook] = []
         self._locks: dict[str, asyncio.Lock] = {}
 
@@ -1142,6 +1148,43 @@ class TaskFinalizer:
                     failure_streak=1 if not eval_res.goal_achieved else 0,
                 )
                 await self.repo.update_goal(goal_uuid, verified_ig=verified_ig_val, cooldown_until=cooldown_at)
+
+                # V6.0: T1 directive completion & L1 strategic goal outcome + ROI value update
+                exp_meta = goal_dict.get("expected_outcome") or {}
+                dir_key = str(exp_meta.get("directive_key") or "").strip() if isinstance(exp_meta, dict) else ""
+                if self.priority_arbiter is not None and dir_key:
+                    try:
+                        await self.priority_arbiter.complete_directive(
+                            dir_key,
+                            summary=eval_res.summary,
+                            succeeded=bool(eval_res.goal_achieved and verification_passed),
+                            goal_id=str(goal_uuid),
+                            now=now,
+                        )
+                    except Exception as exc:
+                        logger.warning("finalizer.v6_directive_complete_degraded", directive_key=dir_key, error=str(exc))
+
+                sg_key = str(goal_dict.get("strategic_goal_key") or exp_meta.get("strategic_goal_key") or "").strip() if isinstance(exp_meta, dict) else str(goal_dict.get("strategic_goal_key") or "").strip()
+                if self.strategic_goal_manager is not None and sg_key:
+                    try:
+                        await self.strategic_goal_manager.record_task_outcome(
+                            sg_key,
+                            succeeded=bool(eval_res.goal_achieved and verification_passed),
+                            verified_ig=verified_ig_val,
+                            milestone_completed=str(exp_meta.get("milestone_key") or "") or None if isinstance(exp_meta, dict) else None,
+                            now=now,
+                        )
+                        if self.value_evaluator is not None:
+                            cur_metrics = {
+                                "survival_satisfaction": getattr(post_drives.get(DriveType.SURVIVAL.value), "satisfaction", 0.5),
+                                "reproduction_satisfaction": getattr(post_drives.get(DriveType.REPRODUCTION.value), "satisfaction", 0.5),
+                                "curiosity_satisfaction": getattr(post_drives.get(DriveType.CURIOSITY.value), "satisfaction", 0.5),
+                                "avg_verified_ig": round(float(verified_ig_val), 4),
+                                "goal_success_rate": 1.0 if (eval_res.goal_achieved and verification_passed) else 0.0,
+                            }
+                            await self.value_evaluator.evaluate_goal(sg_key, cur_metrics, now=now)
+                    except Exception as exc:
+                        logger.warning("finalizer.v6_strategic_goal_update_degraded", strategic_goal_key=sg_key, error=str(exc))
 
             # V3.1: Prediction Error calibration (verified_ig - predicted_ig -> feeds Affect surprise!)
             predicted_ig_raw = (goal_row or {}).get("predicted_ig")

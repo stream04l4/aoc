@@ -109,6 +109,7 @@ class MetaReflectionManager:
         self_edit_enabled: bool = False,
         self_edit_auto_approve_enabled: bool = False,
         self_edit_policy_mode: str = "strict",
+        strategic_goal_manager: Any = None,
     ) -> None:
         self.repo = repo
         self.brain = brain
@@ -129,6 +130,7 @@ class MetaReflectionManager:
         self.self_edit_enabled = bool(self_edit_enabled)
         self.self_edit_auto_approve_enabled = bool(self_edit_auto_approve_enabled)
         self.self_edit_policy_mode = str(self_edit_policy_mode or "strict").strip().lower() or "strict"
+        self.strategic_goal_manager = strategic_goal_manager
 
     async def get_state(self) -> dict[str, Any]:
         rows = await self.repo.list_world_items(kind="meta_reflection_state")
@@ -864,6 +866,22 @@ class MetaReflectionManager:
                     if outreach_res.get("sent"):
                         new_last_l2_at = cur_now.isoformat()
 
+        strategic_goal_outcome: dict[str, Any] = {"proposed": False}
+        if self.strategic_goal_manager is not None and isinstance(output.strategic_goal_proposal, dict):
+            try:
+                sg_prop = dict(output.strategic_goal_proposal)
+                if str(sg_prop.get("title") or "").strip():
+                    strategic_goal_outcome = await self.strategic_goal_manager.propose_or_activate(
+                        sg_prop,
+                        baseline_metrics=current_metrics,
+                        origin="meta_reflection",
+                        allow_replace_lowest=True,
+                        now=cur_now,
+                    )
+            except Exception as exc:
+                strategic_goal_outcome = {"proposed": True, "created": False, "error": str(exc)[:200]}
+                logger.warning("meta_reflection.strategic_goal_propose_failed", error=str(exc))
+
         reflection_count = int(prev_state.get("reflection_count") or 0) + 1
         last_pb_domain = prev_state.get("last_applied_playbook_domain")
         if playbook_outcome.get("saved") and playbook_outcome.get("domain"):
@@ -900,6 +918,7 @@ class MetaReflectionManager:
             "last_playbook_outcome": playbook_outcome,
             "last_refactor_outcome": refactor_outcome,
             "last_l2_outcome": l2_outcome,
+            "last_strategic_goal_outcome": strategic_goal_outcome,
             "baseline_metrics": current_metrics,
             "last_attribution": attribution_impact if attribution_impact is not None else prev_state.get("last_attribution"),
             "last_attribution_for": last_attr_for,
