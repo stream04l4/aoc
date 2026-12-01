@@ -92,10 +92,15 @@ from app.cognition.preflight import (
     is_structured_output_gateway_enabled,
     classify_code_exec_timeout_reroute,
     is_code_exec_timeout_reroute_enabled,
+    precheck_plan_timeout_budget,
+    PLAN_TIMEOUT_BUDGET_CAPPED,
+    PLAN_TIMEOUT_BUDGET_DEGRADED,
     protect_goal_output,
     protect_plan_output,
+    repair_plan_short_fields,
     stabilize_model_content,
     structured_output_preflight,
+    validate_plan_short_fields,
     trim_prompt_for_gateway,
 )
 from app.core.enums import PermissionLevel
@@ -301,6 +306,61 @@ def _budget_capped_plan_timeout(plan_obj: ActionPlan, budget_remaining: Any) -> 
         return plan_obj
     if capped < plan_obj.timeout_seconds:
         return plan_obj.model_copy(update={"timeout_seconds": int(capped)})
+    return plan_obj
+
+
+PLAN_SHORT_GATE_REPAIRED = "SHORT_FIELD_REPAIRED"
+PLAN_SHORT_GATE_FAILED = "SHORT_FIELD_GATE_FAILED"
+PLAN_TIMEOUT_BUDGET_DEGRADED_CODE = "TIMEOUT_BUDGET_DEGRADED"
+
+
+def _plan_short_field_gate(plan_obj: ActionPlan, goal_title: str, report: OutputGuardReport) -> ActionPlan:
+    """Post-generation short-field format gate with at most one repair retry.
+
+    Bounded and fail-closed (never raises): candidates whose short fields
+    pass are returned unchanged; a violation triggers exactly ONE bounded
+    deterministic repair retry; a candidate that still fails is replaced by a
+    non-executable conservative L0 plan (marked inconclusive via
+    ``output_guard``) so a corrupted/over-long plan is never dispatched.
+    """
+    if validate_plan_short_fields(plan_obj).ok:
+        return plan_obj
+    repaired, changed = repair_plan_short_fields(plan_obj)
+    if changed:
+        report.repair_count += 1
+    if validate_plan_short_fields(repaired).ok:
+        return repaired.model_copy(update={"output_guard": PLAN_SHORT_GATE_REPAIRED})
+    report.verdict = PLAN_SHORT_GATE_FAILED
+    return conservative_action_plan(
+        goal_title=goal_title, reason_code=PLAN_SHORT_GATE_FAILED
+    ).model_copy(update={"should_execute": False})
+
+
+def _plan_timeout_budget_precheck(
+    plan_obj: ActionPlan,
+    budget_remaining: Any,
+    goal_title: str,
+    report: OutputGuardReport,
+    *,
+    original_request_seconds: int | None = None,
+) -> ActionPlan:
+    """Pre-execution timeout-budget precheck with safe degradation (never raises).
+
+    Over-budget plans are degraded, never hard-failed: the requested timeout
+    is capped to the budget-derived allowance (safe, bounded execution - no
+    unbounded wait), and a denied budget skips the high-risk execution by
+    returning a non-executable conservative L0 plan.
+    """
+    verdict = precheck_plan_timeout_budget(
+        plan_obj, budget_remaining, original_request_seconds=original_request_seconds
+    )
+    if verdict.status == PLAN_TIMEOUT_BUDGET_CAPPED and verdict.allowed_timeout_seconds:
+        return plan_obj.model_copy(update={"timeout_seconds": int(verdict.allowed_timeout_seconds)})
+    if verdict.status == PLAN_TIMEOUT_BUDGET_DEGRADED:
+        report.verdict = PLAN_TIMEOUT_BUDGET_DEGRADED_CODE
+        return conservative_action_plan(
+            goal_title=goal_title, reason_code=PLAN_TIMEOUT_BUDGET_DEGRADED_CODE
+        ).model_copy(update={"should_execute": False})
     return plan_obj
 
 
@@ -1473,6 +1533,7 @@ class CognitionBrain(BrainInterface):
             candidate = self._apply_structured_output_preflight(
                 candidate, kind="plan", schema_cls=ActionPlan, report=report
             )
+            original_request_seconds: int | None = None
             if candidate is None:
                 if self.codex_output_preflight_enabled:
                     # Bounded Codex output preflight (JSON-safe, never raises):
@@ -1513,8 +1574,20 @@ class CognitionBrain(BrainInterface):
                     report.verdict = plan_obj.output_guard
             else:
                 plan_obj = protect_plan_output(candidate, goal_title=goal_title, report=report)
+                original_request_seconds = plan_obj.timeout_seconds
                 plan_obj = _budget_capped_plan_timeout(plan_obj, context.budget_remaining)
             plan_obj = self._apply_code_exec_timeout_reroute(plan_obj, context, report)
+            # self_edit:26279639be - pre-execution timeout-budget precheck
+            # (safe degradation, no unbounded wait) + bounded short-field
+            # format gate with at most one repair retry (fail-closed).
+            plan_obj = _plan_timeout_budget_precheck(
+                plan_obj,
+                context.budget_remaining,
+                goal_title,
+                report,
+                original_request_seconds=original_request_seconds,
+            )
+            plan_obj = _plan_short_field_gate(plan_obj, goal_title, report)
             report.consecutive_failures = self._record_guard_outcome(
                 "plan", plan_obj.output_guard in _GUARD_FAILURE_VERDICTS
             )

@@ -972,6 +972,199 @@ def protect_plan_output(
     return model
 
 # ---------------------------------------------------------------------------
+# Plan Short-Field Format Gate & Pre-Execution Timeout-Budget Precheck
+# (self_edit:26279639be; additive, deterministic, zero LLM calls, never raises)
+#
+#   1. validate_plan_short_fields()  - bounded short-field format check for a
+#      generated plan: required short fields (goal_title / objective) must be
+#      non-empty and every short text field / success-criterion stays within a
+#      conservative cap (short-conclusion preference, fail-closed verdicts).
+#   2. repair_plan_short_fields()    - ONE bounded deterministic repair retry
+#      (shorten over-length fields, trim the criteria list).  Callers must
+#      invoke it at most once per candidate; a candidate that still fails the
+#      re-check must be marked non-executable / inconclusive (never raises).
+#   3. precheck_plan_timeout_budget() - pre-execution timeout-budget precheck:
+#      overage -> CAPPED to the budget-derived allowance (safe degradation,
+#      never an unbounded wait); denied budget -> DEGRADED so the caller skips
+#      the high-risk external execution instead of failing the cycle.
+# ---------------------------------------------------------------------------
+
+PLAN_SHORT_FIELD_OK = "PLAN_SHORT_FIELD_OK"
+PLAN_SHORT_FIELD_OVER_LENGTH = "PLAN_SHORT_FIELD_OVER_LENGTH"
+PLAN_SHORT_FIELD_EMPTY = "PLAN_SHORT_FIELD_EMPTY"
+
+# Conservative caps (chars) for the plan's short decision fields.
+PLAN_SHORT_FIELD_LIMITS: Mapping[str, int] = {
+    "goal_title": SOFT_TITLE_FIELD_CHARS,
+    "objective": 240,
+    "description": SOFT_TEXT_FIELD_CHARS,
+    "expected_output": SOFT_TEXT_FIELD_CHARS,
+    "rationale": 320,
+}
+PLAN_SHORT_SUCCESS_CRITERION_CHARS = 120
+PLAN_SHORT_SUCCESS_CRITERIA_MAX_ITEMS = 5
+
+PLAN_TIMEOUT_BUDGET_OK = "TIMEOUT_BUDGET_OK"
+PLAN_TIMEOUT_BUDGET_CAPPED = "TIMEOUT_BUDGET_CAPPED"
+PLAN_TIMEOUT_BUDGET_DEGRADED = "TIMEOUT_BUDGET_DEGRADED"
+
+
+class PlanShortFieldVerdict(BaseModel):
+    """Deterministic verdict of the plan short-field format check."""
+
+    ok: bool
+    reason_code: str = PLAN_SHORT_FIELD_OK
+    violations: list[str] = Field(default_factory=list)
+
+
+class PlanTimeoutBudgetVerdict(BaseModel):
+    """Deterministic verdict of the pre-execution timeout-budget precheck."""
+
+    status: str = PLAN_TIMEOUT_BUDGET_OK
+    requested_timeout_seconds: int = 0
+    allowed_timeout_seconds: int | None = None
+    notes: list[str] = Field(default_factory=list)
+
+
+def validate_plan_short_fields(plan_obj: ActionPlan) -> PlanShortFieldVerdict:
+    """Bounded short-field format check for a generated plan (never raises).
+
+    ``goal_title`` and ``objective`` must be non-empty; the short text fields
+    and the success-criteria list must stay within conservative caps.  Any
+    internal error degrades to a pass-through verdict so this gate can never
+    take generation down with an unhandled exception.
+    """
+    try:
+        violations: list[str] = []
+        for field_name, limit in PLAN_SHORT_FIELD_LIMITS.items():
+            value = str(getattr(plan_obj, field_name) or "")
+            if field_name in ("goal_title", "objective") and not value.strip():
+                violations.append(f"empty:{field_name}")
+            elif len(value) > limit:
+                violations.append(f"over_length:{field_name}={len(value)}>{limit}")
+        criteria = list(getattr(plan_obj, "success_criteria", None) or [])
+        if len(criteria) > PLAN_SHORT_SUCCESS_CRITERIA_MAX_ITEMS:
+            violations.append(f"too_many_success_criteria={len(criteria)}")
+        for idx, item in enumerate(criteria[: PLAN_SHORT_SUCCESS_CRITERIA_MAX_ITEMS + 1]):
+            if len(str(item or "").strip()) > PLAN_SHORT_SUCCESS_CRITERION_CHARS:
+                violations.append(f"over_length:success_criteria[{idx}]")
+        if not violations:
+            return PlanShortFieldVerdict(ok=True)
+        reason_code = (
+            PLAN_SHORT_FIELD_EMPTY
+            if any(v.startswith("empty:") for v in violations)
+            else PLAN_SHORT_FIELD_OVER_LENGTH
+        )
+        return PlanShortFieldVerdict(ok=False, reason_code=reason_code, violations=violations)
+    except Exception:
+        return PlanShortFieldVerdict(ok=True)
+
+
+def repair_plan_short_fields(plan_obj: ActionPlan) -> tuple[ActionPlan, bool]:
+    """One bounded deterministic repair of short-field violations (never raises).
+
+    Shortens over-length short fields at sentence boundaries and trims the
+    success-criteria list / items to their caps.  Returns ``(repaired,
+    changed)``; callers must invoke this at most once per candidate (the
+    re-check decides the fail-closed outcome).
+    """
+    try:
+        updates: dict[str, Any] = {}
+        changed = False
+        for field_name, limit in PLAN_SHORT_FIELD_LIMITS.items():
+            value = str(getattr(plan_obj, field_name) or "")
+            if len(value) > limit:
+                updates[field_name] = _shorten_text_field(value, limit)
+                changed = True
+        criteria = [str(item or "").strip() for item in (getattr(plan_obj, "success_criteria", None) or [])]
+        new_criteria = [
+            _shorten_text_field(item, PLAN_SHORT_SUCCESS_CRITERION_CHARS)
+            for item in criteria[:PLAN_SHORT_SUCCESS_CRITERIA_MAX_ITEMS]
+            if item
+        ]
+        if new_criteria != [c for c in criteria if c]:
+            updates["success_criteria"] = new_criteria
+            changed = True
+        if not changed:
+            return plan_obj, False
+        return plan_obj.model_copy(update=updates), True
+    except Exception:
+        return plan_obj, False
+
+
+def _plan_budget_flag_allowed(budget_remaining: Any) -> bool | None:
+    """Read the budget's ``allowed`` flag (None when absent/unusable)."""
+    if budget_remaining is None:
+        return None
+    try:
+        value = (
+            budget_remaining.get("allowed")
+            if isinstance(budget_remaining, Mapping)
+            else getattr(budget_remaining, "allowed", None)
+        )
+    except Exception:
+        return None
+    return value if isinstance(value, bool) else None
+
+
+def precheck_plan_timeout_budget(
+    plan_obj: ActionPlan,
+    budget_remaining: Any,
+    *,
+    original_request_seconds: int | None = None,
+    min_viable_seconds: int = 120,
+    max_timeout_seconds: int = 600,
+) -> PlanTimeoutBudgetVerdict:
+    """Pre-execution timeout-budget precheck (deterministic, never raises).
+
+    - non-code-execution plans and non-positive timeouts pass through (OK);
+    - without usable budget metrics the precheck is inconclusive and passes;
+    - a denied budget (``allowed=False``) is DEGRADED: the caller must skip
+      the high-risk external execution (safe degradation, not a hard failure);
+    - otherwise the requested timeout (the original request when given, so an
+      upstream cap stays idempotent) is compared against the budget-derived
+      allowance: overage is reported as CAPPED with the allowed timeout so
+      execution degrades to a bounded window instead of an unbounded wait.
+    """
+    requested = int(plan_obj.timeout_seconds or 0)
+    base = max(requested, int(original_request_seconds or 0))
+    if plan_obj.execution_mode not in CODE_EXECUTION_MODES or requested <= 0:
+        return PlanTimeoutBudgetVerdict(status=PLAN_TIMEOUT_BUDGET_OK, requested_timeout_seconds=requested)
+    if not isinstance(budget_remaining, Mapping) and not isinstance(budget_remaining, BudgetStatus):
+        return PlanTimeoutBudgetVerdict(
+            status=PLAN_TIMEOUT_BUDGET_OK,
+            requested_timeout_seconds=requested,
+            notes=["no usable budget snapshot: precheck inconclusive (pass-through)"],
+        )
+    if _plan_budget_flag_allowed(budget_remaining) is False:
+        return PlanTimeoutBudgetVerdict(
+            status=PLAN_TIMEOUT_BUDGET_DEGRADED,
+            requested_timeout_seconds=requested,
+            notes=["budget denied: skip high-risk execution (safe degradation)"],
+        )
+    try:
+        allowed = derive_code_execution_timeout(
+            budget_remaining,
+            base_timeout_seconds=base,
+            min_timeout_seconds=min_viable_seconds,
+            max_timeout_seconds=max(max_timeout_seconds, base),
+        )
+    except Exception:
+        return PlanTimeoutBudgetVerdict(
+            status=PLAN_TIMEOUT_BUDGET_OK,
+            requested_timeout_seconds=requested,
+            notes=["budget metrics unusable: precheck inconclusive (pass-through)"],
+        )
+    if allowed < requested:
+        return PlanTimeoutBudgetVerdict(
+            status=PLAN_TIMEOUT_BUDGET_CAPPED,
+            requested_timeout_seconds=requested,
+            allowed_timeout_seconds=int(allowed),
+            notes=[f"requested {requested}s exceeds budget-derived allowance {allowed}s"],
+        )
+    return PlanTimeoutBudgetVerdict(status=PLAN_TIMEOUT_BUDGET_OK, requested_timeout_seconds=requested)
+
+# ---------------------------------------------------------------------------
 # Structured-Output Preflight (V5.5.x; feature-flagged, default OFF)
 #
 # Opt-in text-level safety net for plan/goal generation LLM output:
