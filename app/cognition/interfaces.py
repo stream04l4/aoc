@@ -224,6 +224,11 @@ class GoalPlanOutputGuardConfig(BaseModel):
     # plan/goal generation). Default OFF: the original LLM call path stays
     # completely unchanged.
     structured_output_preflight: bool = False
+    # V5.7: shared output-contract precheck feature flag (unknown-field
+    # rejection / list-normalization / compact JSON / length cap / truncation
+    # repair / timeout degradation for goal & plan structured output).
+    # Default OFF: the original preflight gate stays completely unchanged.
+    output_contract_preflight: bool = False
     max_goal_chars: int = MAX_GOAL_OUTPUT_CHARS
     max_plan_chars: int = MAX_PLAN_OUTPUT_CHARS
     soft_goal_chars: int = SOFT_GOAL_OUTPUT_CHARS

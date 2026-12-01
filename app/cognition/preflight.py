@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import math
 import re
 from datetime import datetime
 from typing import Any, Sequence
@@ -32,6 +33,14 @@ from app.cognition.interfaces import (
     GoalPlanOutputGuardConfig,
     GoalProposal,
     OutputGuardReport,
+)
+from app.cognition.output_contract_precheck import (
+    FAIL_CLOSED_INCONCLUSIVE,
+    PRECHECK_NORMALIZED,
+    PRECHECK_OK,
+    REASON_TIMEOUT_DEGRADED,
+    OutputContract,
+    precheck_text,
 )
 from app.core.enums import PermissionLevel
 from app.drives.arbitration import derive_code_execution_timeout
@@ -1029,6 +1038,108 @@ def is_structured_output_preflight_enabled() -> bool:
     return bool(_goal_plan_guard_config.structured_output_preflight)
 
 
+# ---------------------------------------------------------------------------
+# Output-Contract Preflight (V5.7; feature-flagged, default OFF)
+#
+# Reuses the SHARED deterministic output-contract precheck
+# (app.cognition.output_contract_precheck) as the gate for goal/plan
+# structured output: canonical object-contract validation with unknown-field
+# rejection, empty-content detection, compact JSON constraints (sorted keys,
+# no spaces), a length cap, bounded content-preserving truncation repair, and
+# timeout degradation (a bounded time budget; on expiry the verdict degrades
+# to fail_closed_inconclusive/timeout_degraded and preflight falls back to
+# the minimal valid structure). Flag OFF keeps the original gate untouched.
+# ---------------------------------------------------------------------------
+
+OUTPUT_CONTRACT_PREFLIGHT_ENV = "AOC_OUTPUT_CONTRACT_PREFLIGHT"
+OUTPUT_CONTRACT_PREFLIGHT_TIMEOUT_ENV = "AOC_OUTPUT_CONTRACT_PREFLIGHT_TIMEOUT_SECONDS"
+OUTPUT_CONTRACT_PREFLIGHT_VERSION = "v1"
+DEFAULT_OUTPUT_CONTRACT_PREFLIGHT_TIMEOUT_SECONDS = 5.0
+
+
+def is_output_contract_preflight_enabled() -> bool:
+    """Feature flag for the shared output-contract preflight (default OFF).
+
+    Enabled when ``AOC_OUTPUT_CONTRACT_PREFLIGHT`` is truthy (1/true/yes/on)
+    or when the process-level ``GoalPlanOutputGuardConfig`` carries
+    ``output_contract_preflight=True``. Requires the structured-output
+    preflight master flag to be ON as well.
+    """
+    raw = os.environ.get(OUTPUT_CONTRACT_PREFLIGHT_ENV, "").strip().lower()
+    if raw in _TRUTHY_FLAGS:
+        return True
+    return bool(_goal_plan_guard_config.output_contract_preflight)
+
+
+def get_output_contract_preflight_timeout() -> float:
+    """Bounded time budget (seconds) for one output-contract precheck pass.
+
+    Overridable via ``AOC_OUTPUT_CONTRACT_PREFLIGHT_TIMEOUT_SECONDS``
+    (non-finite / negative values fall back to the default). ``0`` degrades
+    deterministically (used by unit tests for the timeout path).
+    """
+    raw = os.environ.get(OUTPUT_CONTRACT_PREFLIGHT_TIMEOUT_ENV, "").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_OUTPUT_CONTRACT_PREFLIGHT_TIMEOUT_SECONDS
+    if not math.isfinite(value) or value < 0:
+        return DEFAULT_OUTPUT_CONTRACT_PREFLIGHT_TIMEOUT_SECONDS
+    return value
+
+
+def _output_contract_for_kind(kind: str) -> OutputContract:
+    """Build the canonical object contract for one kind ('goal' | 'plan').
+
+    Allowed top-level fields are the pydantic schema's own fields (any extra
+    LLM field fails closed); required fields are the kind's content fields;
+    the length cap is the kind's configured max output chars.
+    """
+    kind_norm = _normalize_preflight_kind(kind)
+    model = GoalProposal if kind_norm == "goal" else ActionPlan
+    cfg = get_goal_plan_guard_config()
+    max_chars = int(cfg.max_goal_chars if kind_norm == "goal" else cfg.max_plan_chars)
+    return OutputContract(
+        name=kind_norm,
+        allowed_fields=frozenset(model.model_fields),
+        required_fields=frozenset(_PREFLIGHT_REQUIRED_FIELDS[kind_norm]),
+        max_chars=max(1, max_chars),
+    )
+
+
+def _structured_output_preflight_contract(text: str, kind: str) -> StructuredOutputPreflightResult:
+    """Shared-precheck gate for one goal/plan structured-output pass.
+
+    Delegates to the shared output-contract precheck (compact JSON, length
+    cap, truncation repair, timeout degradation) and maps the verdict onto
+    the preflight status vocabulary. NEVER raises.
+    """
+    contract = _output_contract_for_kind(kind)
+    verdict = precheck_text(
+        text,
+        contract=contract,
+        repair_truncation=True,
+        timeout_seconds=get_output_contract_preflight_timeout(),
+    )
+    if verdict.status == FAIL_CLOSED_INCONCLUSIVE:
+        note = f"output-contract precheck fail_closed_inconclusive: {verdict.reason}"
+        if verdict.reason == REASON_TIMEOUT_DEGRADED:
+            note += " (bounded time budget exhausted; degraded to minimal fallback)"
+        if verdict.notes:
+            note += f" [{verdict.notes[0][:160]}]"
+        return _preflight_fallback_result(kind, text, [note])
+    status = PREFLIGHT_REPAIRED if verdict.repaired else PREFLIGHT_OK
+    notes = [f"output-contract precheck v{OUTPUT_CONTRACT_PREFLIGHT_VERSION}: {verdict.reason}"]
+    notes.extend(str(n) for n in verdict.notes)
+    return StructuredOutputPreflightResult(
+        enabled=True,
+        status=status,
+        json_text=verdict.compact_json,
+        raw_chars=len(text),
+        notes=notes,
+    )
+
+
 class StructuredOutputPreflightResult(BaseModel):
     """Outcome of one structured-output preflight pass over raw LLM text."""
 
@@ -1163,6 +1274,13 @@ def structured_output_preflight(raw: str | None, *, kind: str = "plan") -> Struc
         return StructuredOutputPreflightResult(
             enabled=False, status=PREFLIGHT_DISABLED, json_text=text, raw_chars=len(text)
         )
+    if is_output_contract_preflight_enabled():
+        try:
+            return _structured_output_preflight_contract(text, kind_norm)
+        except Exception as exc:  # pragma: no cover - defensive net: preflight must never raise
+            return _preflight_fallback_result(
+                kind_norm, text, [f"output-contract preflight internal error, minimal fallback used: {exc}"]
+            )
     try:
         stripped = text.strip()
         if not stripped:
