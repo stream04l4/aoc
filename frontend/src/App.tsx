@@ -47,6 +47,7 @@ export function App() {
 
   // Overview snapshot shared with sidebar header badge
   const [overview, setOverview] = useState<any>(null);
+  const [v6Overview, setV6Overview] = useState<any>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [overviewErr, setOverviewErr] = useState<string | null>(null);
 
@@ -87,9 +88,13 @@ export function App() {
   const fetchOverview = useCallback(() => {
     if (!principal) return;
     setOverviewLoading(true);
-    apiRequest(`/v2/control-center/overview?hours=${windowHours}`)
-      .then((res) => {
+    Promise.all([
+      apiRequest(`/v2/control-center/overview?hours=${windowHours}`),
+      apiRequest('/v6/observability/overview').catch(() => null),
+    ])
+      .then(([res, v6Res]) => {
         setOverview(res);
+        setV6Overview(v6Res && Array.isArray(v6Res.priority_precedence) ? v6Res : null);
         setOverviewErr(null);
         setLastUpdated(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
       })
@@ -98,6 +103,7 @@ export function App() {
           clearStoredToken();
           setToken('');
           setPrincipal(null);
+          setV6Overview(null);
           return;
         }
         setOverviewErr(e?.detail || e?.message || '请求失败');
@@ -168,11 +174,13 @@ export function App() {
         setToken('');
         setPrincipal(null);
         setOverview(null);
+        setV6Overview(null);
       }}
     >
       {activePage === 'overview' && (
         <OverviewPage
           data={overview}
+          v6Overview={v6Overview}
           loading={overviewLoading}
           error={overviewErr}
           onRefresh={() => setRefreshTick((t) => t + 1)}

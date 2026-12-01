@@ -55,7 +55,7 @@ export const NAV_ITEMS: {
 }[] = [
   { id: 'overview', group: 'hub', label: '生命体总览', en: 'Overview', icon: Activity },
   { id: 'drives', group: 'kernel', label: '欲望系统', en: 'Drives · Affect', icon: Flame },
-  { id: 'strategy', group: 'kernel', label: '战略与睡眠', en: 'Goals · Sleep · V6', icon: Target },
+  { id: 'strategy', group: 'kernel', label: '战略与睡眠', en: 'Goals · Sleep · V6', badge: 'V6', icon: Target },
   { id: 'self-model', group: 'kernel', label: '自我认知', en: 'Self · RSI', icon: Fingerprint },
   { id: 'evolution', group: 'kernel', label: '演化谱系', en: 'Evolution · V5', icon: GitBranch },
   { id: 'governance', group: 'kernel', label: '安全与审批', en: 'Governance', icon: Shield },
@@ -115,7 +115,7 @@ export function Layout({
               Control Center
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              {organismName || 'AOC-001'} · V5.0 演化内核
+              {organismName || 'AOC-001'} · V6.0 战略与睡眠内核
             </div>
           </div>
         </div>
@@ -159,6 +159,11 @@ export function Layout({
                   >
                     <Icon className="h-4 w-4 shrink-0" />
                     <span className="truncate">{item.label}</span>
+                    {item.badge && (
+                      <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[9px] font-mono font-semibold text-cyan-700 dark:text-cyan-300 shrink-0">
+                        {item.badge}
+                      </span>
+                    )}
                     <span className="ml-auto text-[10px] text-slate-400 dark:text-slate-500 font-mono truncate">
                       {item.en}
                     </span>

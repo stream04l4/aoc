@@ -1345,10 +1345,16 @@ def create_app(
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="control-center-assets")
 
+        html_no_cache_headers = {
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        }
+
         @app.get("/", include_in_schema=False)
         async def serve_control_center_root() -> Response:
             try:
-                return FileResponse(str(dist_dir / "index.html"))
+                return FileResponse(str(dist_dir / "index.html"), headers=html_no_cache_headers)
             except Exception as exc:
                 raise HTTPException(status_code=503, detail=f"Control Center UI unavailable: {exc}") from exc
 
@@ -1357,8 +1363,10 @@ def create_app(
             try:
                 candidate = (dist_dir / full_path).resolve()
                 if dist_dir.resolve() in candidate.parents and candidate.is_file():
+                    if candidate.name == "index.html":
+                        return FileResponse(str(candidate), headers=html_no_cache_headers)
                     return FileResponse(str(candidate))
-                return FileResponse(str(dist_dir / "index.html"))
+                return FileResponse(str(dist_dir / "index.html"), headers=html_no_cache_headers)
             except Exception as exc:
                 raise HTTPException(status_code=503, detail=f"Control Center UI unavailable: {exc}") from exc
 

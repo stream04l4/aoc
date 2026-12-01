@@ -1,6 +1,7 @@
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { OverviewPage } from '../pages/OverviewPage';
 import { StrategySleepPage } from '../pages/StrategySleepPage';
 import { clearStoredToken, setStoredToken } from '../api/client';
 
@@ -112,5 +113,49 @@ describe('V6.0 StrategySleepPage UI', () => {
     expect(screen.getByText('0.782')).toBeInTheDocument();
     expect(screen.getByText('sleep:20261201_170000_aa11')).toBeInTheDocument();
     expect(screen.getByText('技能 2 · 规则 1')).toBeInTheDocument();
+  });
+
+  it('renders V6.0 quick-status banner on OverviewPage and navigates to strategy page', () => {
+    const onNavigate = vi.fn();
+    render(
+      <OverviewPage
+        data={{
+          window_hours: 24,
+          organism: { name: 'AOC-001', lifecycle_state: 'ACTIVE', cycle_count: 3580, scheduler_running: true },
+          latest_cycle: { cycle_id: 'c1', selected_drive: 'reproduction' },
+          drives: [],
+          drive_trend: [],
+          recent_tasks: [],
+          recent_decisions: [],
+          components: {},
+          stats: { usage_by_category: {} },
+        }}
+        v6Overview={{
+          priority_precedence: ['T-1', 'T0', 'T1', 'T2', 'SLEEP'],
+          halted: false,
+          open_directives_count: 2,
+          open_ideas_count: 5,
+          strategic_goals_summary: { total: 4, active: [{ goal_key: 'g1' }, { goal_key: 'g2' }] },
+          latest_sleep_run: { status: 'COMPLETED' },
+        }}
+        loading={false}
+        error={null}
+        onRefresh={vi.fn()}
+        principal={{ name: 'joel', scopes: ['read', 'control'], source: 'static' }}
+        onOpenCycle={vi.fn()}
+        onOpenTask={vi.fn()}
+        onNavigate={onNavigate}
+      />
+    );
+
+    expect(screen.getByText('衍生战略目标 · 优先级仲裁 · 睡眠熵减')).toBeInTheDocument();
+    expect(screen.getByText('T-1 > T0 > T1 > T2 > SLEEP')).toBeInTheDocument();
+    expect(screen.getByText('活跃战略目标: 2')).toBeInTheDocument();
+    expect(screen.getByText('T1 明确指令: 2')).toBeInTheDocument();
+    expect(screen.getByText('T2 想法池: 5')).toBeInTheDocument();
+    expect(screen.getByText('最近睡眠: COMPLETED')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('进入战略与睡眠面板'));
+    expect(onNavigate).toHaveBeenCalledWith('strategy');
   });
 });

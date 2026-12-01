@@ -43,7 +43,7 @@ export function AuthGate({
             AOC Control Center
           </h1>
           <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-            Artificial Organism Core V2.1 · 受 Bearer Token 与 RBAC Scope 保护的可观测控制中心
+            Artificial Organism Core V6.0 · 受 Bearer Token 与 RBAC Scope 保护的可观测控制中心
           </p>
         </div>
 

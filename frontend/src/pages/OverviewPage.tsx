@@ -4,10 +4,13 @@ import {
   Cpu,
   Database,
   Flame,
+  Moon,
+  OctagonAlert,
   Play,
   Pause,
   Server,
   Sparkles,
+  Target,
   Zap,
   ArrowUpRight,
 } from 'lucide-react';
@@ -44,6 +47,7 @@ import { OrganismAnatomy } from '../components/OrganismAnatomy';
 
 export function OverviewPage({
   data,
+  v6Overview,
   loading,
   error,
   onRefresh,
@@ -53,6 +57,7 @@ export function OverviewPage({
   onNavigate,
 }: {
   data: any;
+  v6Overview?: any;
   loading: boolean;
   error: string | null;
   onRefresh: () => void;
@@ -165,6 +170,61 @@ export function OverviewPage({
         {ctrlMsg && (
           <div className="mt-3 text-xs text-cyan-600 dark:text-cyan-400">{ctrlMsg}</div>
         )}
+      </Card>
+
+      {/* V6.0 Quick-Status Banner & Entry */}
+      <Card className="p-4 border-cyan-500/25 bg-gradient-to-r from-cyan-500/[0.06] via-white to-violet-500/[0.05] dark:from-cyan-500/10 dark:via-slate-900/80 dark:to-violet-500/10">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 rounded-full bg-cyan-500/15 px-2 py-0.5 text-[10px] font-mono font-semibold text-cyan-700 dark:text-cyan-300">
+                <Target className="h-3 w-3" /> V6.0
+              </span>
+              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                衍生战略目标 · 优先级仲裁 · 睡眠熵减
+              </span>
+              <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                {Array.isArray(v6Overview?.priority_precedence) && v6Overview.priority_precedence.length > 0
+                  ? v6Overview.priority_precedence.join(' > ')
+                  : 'T-1 > T0 > T1 > T2 > SLEEP'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                仲裁态:
+                {v6Overview?.halted ? (
+                  <StatusBadge value="CRITICAL" label="T-1 硬急停" />
+                ) : (
+                  <StatusBadge value="ok" label="正常运行" />
+                )}
+              </span>
+              <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-slate-700 dark:bg-slate-800/90 dark:text-slate-200">
+                活跃战略目标:{' '}
+                {v6Overview?.strategic_goals_summary?.active?.length ?? '—'}
+              </span>
+              <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-slate-700 dark:bg-slate-800/90 dark:text-slate-200">
+                T1 明确指令: {v6Overview?.open_directives_count ?? '—'}
+              </span>
+              <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-slate-700 dark:bg-slate-800/90 dark:text-slate-200">
+                T2 想法池: {v6Overview?.open_ideas_count ?? '—'}
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 font-mono text-slate-700 dark:bg-slate-800/90 dark:text-slate-200">
+                {v6Overview?.halted ? (
+                  <OctagonAlert className="h-3 w-3 text-rose-500" />
+                ) : (
+                  <Moon className="h-3 w-3 text-indigo-400" />
+                )}
+                最近睡眠: {v6Overview?.latest_sleep_run?.status || '待触发'}
+              </span>
+            </div>
+          </div>
+
+          {onNavigate && (
+            <Button size="sm" variant="secondary" onClick={() => onNavigate('strategy')}>
+              进入战略与睡眠面板 <ArrowUpRight className="h-3.5 w-3.5" />
+            </Button>
+          )}
+        </div>
       </Card>
 
       {/* V3.2 Humanoid Digital Organism & Four Pluggable Organs Centerpiece */}
