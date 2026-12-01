@@ -719,6 +719,124 @@ def _format_self_edit_status_text(state: dict[str, Any], queue_items: list[dict[
     return "\n".join(lines)
 
 
+async def _dispatch_v6_command(
+    *,
+    cmd_text: str,
+    chat_id: str,
+    username: str,
+    priority_arbiter: Any = None,
+    strategic_goal_manager: Any = None,
+    sleep_engine: Any = None,
+    lifecycle: Any = None,
+    notifier: Any = None,
+) -> dict[str, Any] | None:
+    """Handle V6 Telegram commands (/halt, /resume, /do, /idea, /goals, /sleep)."""
+    parts = cmd_text.strip().split()
+    if not parts:
+        return None
+    cmd = parts[0].split("@", 1)[0].lower()
+    arg = " ".join(parts[1:]).strip()
+    if cmd not in {"/halt", "/resume", "/do", "/idea", "/goals", "/sleep"}:
+        return None
+
+    async def _reply(msg: str) -> None:
+        if notifier is not None and chat_id:
+            try:
+                await notifier._post("sendMessage", {"chat_id": chat_id, "text": msg[:3900]})
+            except Exception as exc:
+                logger.warning("telegram.v6_reply_failed", command=cmd, error=str(exc))
+
+    if cmd == "/halt":
+        if priority_arbiter is None:
+            await _reply("⚠️ V6 优先级仲裁器尚未启用。")
+            return {"ok": False, "kind": "v6_halt", "error": "priority_arbiter_unavailable"}
+        res = await priority_arbiter.trigger_halt(
+            reason=arg or "telegram_halt",
+            operator=f"telegram:{username}",
+        )
+        await _reply(
+            f"🛑 [T-1 紧急急停已激活]\n原因：{res.get('reason')}\n"
+            f"已中断在途任务：{len(res.get('cancelled_tasks') or [])} 个\n发送 /resume 可恢复运行。"
+        )
+        return {"ok": True, "kind": "v6_halt", "result": res}
+
+    if cmd == "/resume":
+        if priority_arbiter is None:
+            await _reply("⚠️ V6 优先级仲裁器尚未启用。")
+            return {"ok": False, "kind": "v6_resume", "error": "priority_arbiter_unavailable"}
+        res = await priority_arbiter.resume_from_halt(
+            reason=arg or "telegram_resume",
+            operator=f"telegram:{username}",
+        )
+        await _reply(f"▶️ [T-1 急停已解除]\n操作人：{username}\n生命体已恢复正常调度。")
+        return {"ok": True, "kind": "v6_resume", "result": res}
+
+    if cmd == "/do":
+        if not arg:
+            await _reply("用法：/do <必须立即执行的人工指令内容>")
+            return {"ok": True, "kind": "v6_directive_usage"}
+        if priority_arbiter is None:
+            await _reply("⚠️ V6 优先级仲裁器尚未启用。")
+            return {"ok": False, "kind": "v6_directive", "error": "priority_arbiter_unavailable"}
+        item = await priority_arbiter.enqueue_directive(
+            arg,
+            sender=username,
+            source="telegram",
+            chat_id=chat_id,
+        )
+        if lifecycle is not None and hasattr(lifecycle, "wake"):
+            try:
+                lifecycle.wake(reason=f"Telegram /do T1 directive from {username}")
+            except Exception:
+                pass
+        await _reply(f"📌 [T1 明确指令已入队]\n编号：{item['directive_key']}\n内容：{arg[:200]}\n将在下一轮穿透响应（不抢占 T0 生存危机）。")
+        return {"ok": True, "kind": "v6_directive", "directive": item}
+
+    if cmd == "/idea":
+        if not arg:
+            await _reply("用法：/idea <探索灵感/想法内容>")
+            return {"ok": True, "kind": "v6_idea_usage"}
+        if priority_arbiter is None:
+            await _reply("⚠️ V6 优先级仲裁器尚未启用。")
+            return {"ok": False, "kind": "v6_idea", "error": "priority_arbiter_unavailable"}
+        item = await priority_arbiter.enqueue_idea(
+            arg,
+            sender=username,
+            source="telegram",
+        )
+        await _reply(f"💡 [T2 想法池已收录]\n编号：{item['idea_key']}\n内容：{arg[:200]}\n将在好奇心/繁殖驱动窗口中评估采纳。")
+        return {"ok": True, "kind": "v6_idea", "idea": item}
+
+    if cmd == "/goals":
+        goals: list[dict[str, Any]] = []
+        if strategic_goal_manager is not None:
+            goals = await strategic_goal_manager.build_context_for_brain(limit=8)
+        if not goals:
+            await _reply("🎯 当前暂无 ACTIVE 衍生战略目标。")
+        else:
+            lines = [f"🎯 [活跃衍生战略目标 ({len(goals)})]"]
+            for g in goals:
+                lines.append(
+                    f"- [{g.get('value_tier', 'NEUTRAL')} {g.get('value_score', 0.5):.2f}] "
+                    f"{g.get('goal_key')} ({g.get('parent_drive')}/{g.get('category')}): {g.get('title')} [{g.get('progress')}]"
+                )
+            await _reply("\n".join(lines))
+        return {"ok": True, "kind": "v6_goals", "count": len(goals), "goals": goals}
+
+    # cmd == "/sleep"
+    if sleep_engine is None:
+        await _reply("⚠️ V6 睡眠整理引擎尚未启用。")
+        return {"ok": False, "kind": "v6_sleep", "error": "sleep_engine_unavailable"}
+    res = await sleep_engine.run_sleep_cycle(trigger_reason="telegram_manual")
+    await _reply(
+        f"🌙 [睡眠记忆整理完成: {res.get('status')}]\n"
+        f"编号：{res.get('run_key')}\n"
+        f"整理记忆：{res.get('memories_compacted', 0)} | 清理技能：{res.get('skills_tidied', 0)} | "
+        f"评估目标：{res.get('goals_evaluated', 0)} (剪枝 {res.get('goals_pruned', 0)}) | 释放：{res.get('bytes_reclaimed', 0)}B"
+    )
+    return {"ok": True, "kind": "v6_sleep", "sleep_run": res}
+
+
 class TelegramWebhookHandler:
     """Authenticates Telegram Webhook callbacks and routes approvals through ApprovalService."""
 
@@ -734,6 +852,9 @@ class TelegramWebhookHandler:
         lifecycle: Any = None,
         social_settings: SocialSettings | None = None,
         self_edit_manager: Any = None,
+        priority_arbiter: Any = None,
+        strategic_goal_manager: Any = None,
+        sleep_engine: Any = None,
     ) -> None:
         self.settings = settings
         self.approval_service = approval_service
@@ -745,6 +866,9 @@ class TelegramWebhookHandler:
         self.lifecycle = lifecycle
         self.social_settings = social_settings
         self.self_edit_manager = self_edit_manager
+        self.priority_arbiter = priority_arbiter
+        self.strategic_goal_manager = strategic_goal_manager
+        self.sleep_engine = sleep_engine
 
     async def handle_update(
         self,
@@ -847,6 +971,19 @@ class TelegramWebhookHandler:
                 return hb_res
 
         if ":" not in raw_action:
+            if isinstance(msg, dict) and msg_text.startswith("/"):
+                v6_res = await _dispatch_v6_command(
+                    cmd_text=msg_text,
+                    chat_id=chat_id,
+                    username=username,
+                    priority_arbiter=self.priority_arbiter,
+                    strategic_goal_manager=self.strategic_goal_manager,
+                    sleep_engine=self.sleep_engine,
+                    lifecycle=self.lifecycle,
+                    notifier=self.notifier,
+                )
+                if v6_res is not None:
+                    return v6_res
             if (
                 isinstance(msg, dict)
                 and msg_text
@@ -1004,6 +1141,9 @@ class TelegramPoller:
         succession_manager: Any = None,
         social_settings: SocialSettings | None = None,
         self_edit_manager: Any = None,
+        priority_arbiter: Any = None,
+        strategic_goal_manager: Any = None,
+        sleep_engine: Any = None,
     ) -> None:
         self.settings = settings
         self.notifier = notifier
@@ -1016,6 +1156,9 @@ class TelegramPoller:
         self.succession_manager = succession_manager or getattr(webhook_handler, "succession_manager", None)
         self.social_settings = social_settings
         self.self_edit_manager = self_edit_manager or getattr(webhook_handler, "self_edit_manager", None)
+        self.priority_arbiter = priority_arbiter or getattr(webhook_handler, "priority_arbiter", None)
+        self.strategic_goal_manager = strategic_goal_manager or getattr(webhook_handler, "strategic_goal_manager", None)
+        self.sleep_engine = sleep_engine or getattr(webhook_handler, "sleep_engine", None)
         self._task: asyncio.Task[None] | None = None
         self._stopping = False
 
@@ -1191,6 +1334,19 @@ class TelegramPoller:
 
         parts = text.split()
         cmd = parts[0].lower()
+        v6_res = await _dispatch_v6_command(
+            cmd_text=text,
+            chat_id=chat_id,
+            username=username,
+            priority_arbiter=self.priority_arbiter,
+            strategic_goal_manager=self.strategic_goal_manager,
+            sleep_engine=self.sleep_engine,
+            lifecycle=self.lifecycle,
+            notifier=self.notifier,
+        )
+        if v6_res is not None:
+            return v6_res
+
         if cmd == "/evo_auto_status" and self.self_edit_manager is not None:
             st = await self.self_edit_manager.get_state()
             q_items = await self.self_edit_manager.list_pending_self_edits(limit=5)

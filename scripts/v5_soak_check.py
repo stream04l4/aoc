@@ -38,6 +38,8 @@ from app.storage.models import (
     InstanceRegistryRow,
     LineageRecordRow,
     SkillRegistryRow,
+    SleepConsolidationRunRow,
+    StrategicGoalRow,
     WorldState,
 )
 
@@ -368,6 +370,54 @@ async def run_v5_soak_check(
             checks["v5_2_observability"] = v5_2_obs
             checks["v5_3_observability"] = v5_3_obs
             checks["v5_4_self_edit"] = v5_4_obs
+            # V6.0 cognitive & sleep health (graceful when V6 tables are absent)
+            v6_tables_present = "strategic_goals" in tbls and "sleep_consolidation_runs" in tbls
+            if v6_tables_present:
+                async with db.session() as s:
+                    active_sg_cnt = int(
+                        (
+                            await s.execute(
+                                select(func.count(StrategicGoalRow.id)).where(StrategicGoalRow.status == "ACTIVE")
+                            )
+                        ).scalar_one()
+                    )
+                    sleep_cutoff = now_utc - timedelta(minutes=10)
+                    stuck_sleep_cnt = int(
+                        (
+                            await s.execute(
+                                select(func.count(SleepConsolidationRunRow.id)).where(
+                                    SleepConsolidationRunRow.status == "RUNNING",
+                                    SleepConsolidationRunRow.started_at <= sleep_cutoff,
+                                )
+                            )
+                        ).scalar_one()
+                    )
+                    halted_row = None
+                    if "world_states" in tbls:
+                        halted_row = (
+                            await s.execute(
+                                select(WorldState).where(
+                                    WorldState.kind == "emergency_halt",
+                                    WorldState.key == "primary",
+                                    WorldState.status == "active",
+                                )
+                            )
+                        ).scalar_one_or_none()
+                v6_ok = active_sg_cnt <= 8 and stuck_sleep_cnt == 0
+                if active_sg_cnt > 8:
+                    failures.append(f"V6 active strategic goals exceeded cap ({active_sg_cnt} > 8)")
+                if stuck_sleep_cnt > 0:
+                    failures.append(f"V6 sleep consolidation runs stuck RUNNING > 10m ({stuck_sleep_cnt})")
+                checks["v6_cognitive_health"] = {
+                    "ok": v6_ok,
+                    "skipped": False,
+                    "v6_tables_present": True,
+                    "active_strategic_goals": active_sg_cnt,
+                    "stuck_sleep_runs": stuck_sleep_cnt,
+                    "t_minus_1_halted": halted_row is not None,
+                }
+            else:
+                checks["v6_cognitive_health"] = {"ok": True, "skipped": True, "v6_tables_present": False}
         finally:
             await db.dispose()
     else:
@@ -376,6 +426,7 @@ async def run_v5_soak_check(
         checks["v5_2_observability"] = {"ok": True, "skipped": True}
         checks["v5_3_observability"] = {"ok": True, "skipped": True}
         checks["v5_4_self_edit"] = {"ok": True, "skipped": True}
+        checks["v6_cognitive_health"] = {"ok": True, "skipped": True, "v6_tables_present": False}
 
     # 4. Orphan directory hygiene under instances_root (excluding `snapshots`, `l2-worktrees`, `self-edit`)
     dirs_on_disk: list[str] = []

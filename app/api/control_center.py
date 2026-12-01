@@ -85,6 +85,51 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat()
 
 
+async def _collect_v6_summary_safe(rt: Any) -> dict[str, Any]:
+    """Read-only V6 strategic goals, priority arbiter, and sleep consolidation summary."""
+    kv3 = getattr(getattr(rt, "settings", None), "kernel_v3", None)
+    try:
+        sg_rows = await rt.repo.list_strategic_goals(limit=40)
+        sleep_runs = await rt.repo.list_sleep_runs(limit=5)
+        arb = getattr(rt, "priority_arbiter", None)
+        halted = False
+        open_directives = 0
+        open_ideas = 0
+        if arb is not None:
+            halted, _ = await arb.is_halted()
+            open_directives = len(await arb.list_open_directives(limit=50))
+            open_ideas = len(await arb.list_open_ideas(limit=50))
+        by_status: dict[str, int] = {}
+        for g in sg_rows:
+            st = str(g.get("status") or "UNKNOWN")
+            by_status[st] = by_status.get(st, 0) + 1
+        return {
+            "available": True,
+            "priority_arbiter_enabled": bool(getattr(kv3, "v6_priority_arbiter_enabled", False)),
+            "strategic_goals_enabled": bool(getattr(kv3, "v6_strategic_goals_enabled", False)),
+            "sleep_consolidation_enabled": bool(getattr(kv3, "v6_sleep_consolidation_enabled", False)),
+            "self_risk_approval_enabled": bool(getattr(kv3, "v6_self_risk_approval_enabled", False)),
+            "halted": halted,
+            "open_directives_count": open_directives,
+            "open_ideas_count": open_ideas,
+            "strategic_goals_by_status": by_status,
+            "active_strategic_goals": [
+                {
+                    "goal_key": g.get("goal_key"),
+                    "title": g.get("title"),
+                    "category": g.get("category"),
+                    "value_tier": g.get("value_tier"),
+                    "value_score": g.get("value_score"),
+                }
+                for g in sg_rows
+                if g.get("status") == "ACTIVE"
+            ],
+            "latest_sleep_run": sleep_runs[0] if sleep_runs else None,
+        }
+    except Exception as exc:
+        return {"available": False, "error": str(exc)[:200]}
+
+
 def _redact_db_url(url: str) -> str:
     """Mask password inside database URL while keeping dialect/host/port/db readable."""
     if not url:
@@ -2436,6 +2481,13 @@ def create_control_center_router(get_runtime) -> APIRouter:
                     item(key="self_model.confidence_threshold", label="能力置信下界阈值", description="90% Beta 置信下界达标阈值", effective_value=self_model_yaml.get("confidence_threshold", 0.55), yaml_value=self_model_yaml.get("confidence_threshold"), default_value=0.55),
                     item(key="kernel_v3.reproduction_quality_scoring_enabled", label="繁殖/能力质量驱动评分开关", description="按近期技能复用率、执行可靠性与 Playbook 新鲜度动态评估 Reproduction 欲望（默认关闭）", effective_value=s.kernel_v3.reproduction_quality_scoring_enabled, yaml_value=_nested_get(settings_yaml, "kernel_v3", "reproduction_quality_scoring_enabled"), default_value=False, env_var="AOC_KERNEL_V3__REPRODUCTION_QUALITY_SCORING_ENABLED"),
                     item(key="kernel_v3.skill_lifecycle_gc_enabled", label="技能生命周期合并与过期清理开关", description="定期检测并合并7天重叠零复用技能、归档14天零使用碎片（V5.3 M1）", effective_value=s.kernel_v3.skill_lifecycle_gc_enabled, yaml_value=_nested_get(settings_yaml, "kernel_v3", "skill_lifecycle_gc_enabled"), default_value=False, env_var="AOC_KERNEL_V3__SKILL_LIFECYCLE_GC_ENABLED"),
+                    item(key="kernel_v3.v6_priority_arbiter_enabled", label="V6 五级优先级仲裁与 T-1 急停开关", description="启用 T-1>T0>T1>SLEEP>T2 严格仲裁与指令/想法双队列（V6.0 M1）", effective_value=s.kernel_v3.v6_priority_arbiter_enabled, yaml_value=_nested_get(settings_yaml, "kernel_v3", "v6_priority_arbiter_enabled"), default_value=False, env_var="AOC_KERNEL_V3__V6_PRIORITY_ARBITER_ENABLED"),
+                    item(key="kernel_v3.v6_strategic_goals_enabled", label="V6 衍生战略目标层开关", description="启用由基础欲望衍生的 L1 战略目标与 L2 里程碑层（V6.0 M2）", effective_value=s.kernel_v3.v6_strategic_goals_enabled, yaml_value=_nested_get(settings_yaml, "kernel_v3", "v6_strategic_goals_enabled"), default_value=False, env_var="AOC_KERNEL_V3__V6_STRATEGIC_GOALS_ENABLED"),
+                    item(key="kernel_v3.v6_max_active_strategic_goals", label="活跃衍生战略目标上限", description="同一时刻允许处于 ACTIVE 状态的衍生战略目标最大数量", effective_value=s.kernel_v3.v6_max_active_strategic_goals, yaml_value=_nested_get(settings_yaml, "kernel_v3", "v6_max_active_strategic_goals"), default_value=4, env_var="AOC_KERNEL_V3__V6_MAX_ACTIVE_STRATEGIC_GOALS"),
+                    item(key="kernel_v3.v6_strategic_goal_t2_quota_ratio", label="T2 战略目标最小配额比例", description="T2 调度层保留给衍生战略目标的最小周转配额", effective_value=s.kernel_v3.v6_strategic_goal_t2_quota_ratio, yaml_value=_nested_get(settings_yaml, "kernel_v3", "v6_strategic_goal_t2_quota_ratio"), default_value=0.25, env_var="AOC_KERNEL_V3__V6_STRATEGIC_GOAL_T2_QUOTA_RATIO"),
+                    item(key="kernel_v3.v6_value_evaluator_enabled", label="V6 客观价值归因与自动剪枝开关", description="按真实欲望改善与执行产出对衍生目标打分并淘汰低效分支（V6.0 M3）", effective_value=s.kernel_v3.v6_value_evaluator_enabled, yaml_value=_nested_get(settings_yaml, "kernel_v3", "v6_value_evaluator_enabled"), default_value=False, env_var="AOC_KERNEL_V3__V6_VALUE_EVALUATOR_ENABLED"),
+                    item(key="kernel_v3.v6_strategic_high_value_threshold", label="高价值目标晋升阈值", description="连续两窗价值分达标后晋升 HIGH_VALUE 提升调度权重", effective_value=s.kernel_v3.v6_strategic_high_value_threshold, default_value=0.70, env_var="AOC_KERNEL_V3__V6_STRATEGIC_HIGH_VALUE_THRESHOLD"),
+                    item(key="kernel_v3.v6_strategic_prune_threshold", label="低价值目标自动剪枝阈值", description="真实价值低于该阈值且满最低样本后自动置为 PRUNED", effective_value=s.kernel_v3.v6_strategic_prune_threshold, default_value=0.30, env_var="AOC_KERNEL_V3__V6_STRATEGIC_PRUNE_THRESHOLD"),
                 ],
             },
             {
@@ -2489,6 +2541,11 @@ def create_control_center_router(get_runtime) -> APIRouter:
                     item(key="kernel_v3.self_edit_deploy_verify_enabled", label="隔离候选部署实盘验证开关", description="通过隔离宿主机 Verifier 启动候选容器并运行真实周期验收（V5.5）", effective_value=s.kernel_v3.self_edit_deploy_verify_enabled, yaml_value=_nested_get(settings_yaml, "kernel_v3", "self_edit_deploy_verify_enabled"), default_value=False, env_var="AOC_KERNEL_V3__SELF_EDIT_DEPLOY_VERIFY_ENABLED"),
                     item(key="kernel_v3.self_edit_deploy_verify_required", label="实盘验证阻塞门禁开关", description="启用后仅通过隔离容器实盘验证的提交才可推进 evo/auto（V5.5）", effective_value=s.kernel_v3.self_edit_deploy_verify_required, yaml_value=_nested_get(settings_yaml, "kernel_v3", "self_edit_deploy_verify_required"), default_value=True, env_var="AOC_KERNEL_V3__SELF_EDIT_DEPLOY_VERIFY_REQUIRED"),
                     item(key="verifier.enabled", label="宿主机候选验证器客户端开关", description="是否启用 Unix Socket 宿主机隔离验证通道（绝不暴露 docker.sock）（V5.5）", effective_value=s.verifier.enabled, default_value=False, env_var="AOC_VERIFIER__ENABLED"),
+                    item(key="kernel_v3.v6_self_risk_approval_enabled", label="V6 高自主数字风险自审开关", description="可逆 L0-L2 任务自动放行，仅拦截网络滥用/窃密/提权/锁定宪法红线（V6.0 M3）", effective_value=s.kernel_v3.v6_self_risk_approval_enabled, default_value=False, env_var="AOC_KERNEL_V3__V6_SELF_RISK_APPROVAL_ENABLED"),
+                    item(key="kernel_v3.v6_outbound_max_requests_per_hour", label="外联出站每小时请求硬限", description="防止外部 HTTP 洪水/DDoS 误触发的总出站上限", effective_value=s.kernel_v3.v6_outbound_max_requests_per_hour, default_value=120, env_var="AOC_KERNEL_V3__V6_OUTBOUND_MAX_REQUESTS_PER_HOUR"),
+                    item(key="kernel_v3.v6_outbound_per_domain_rpm", label="单域名每分钟出站速率上限", description="针对单一目标域名的每分钟最大外联请求数", effective_value=s.kernel_v3.v6_outbound_per_domain_rpm, default_value=12, env_var="AOC_KERNEL_V3__V6_OUTBOUND_PER_DOMAIN_RPM"),
+                    item(key="kernel_v3.v6_t1_directive_ttl_hours", label="T1 人工指令队列有效期 (h)", description="未执行 T1 指令的默认过期时长", effective_value=s.kernel_v3.v6_t1_directive_ttl_hours, default_value=24.0, env_var="AOC_KERNEL_V3__V6_T1_DIRECTIVE_TTL_HOURS"),
+                    item(key="kernel_v3.v6_quiet_daily_digest_enabled", label="静默每日汇总开关", description="启用后非紧急 milestone_report 在 24h 内折叠汇总，减少打扰", effective_value=s.kernel_v3.v6_quiet_daily_digest_enabled, default_value=False, env_var="AOC_KERNEL_V3__V6_QUIET_DAILY_DIGEST_ENABLED"),
                     item(key="telegram.bot_token", label="Telegram Bot Token", description="机器人 API 密钥（严格脱敏）", effective_value=bool(s.telegram.bot_token and s.telegram.bot_token.get_secret_value()), env_var="AOC_TELEGRAM__BOT_TOKEN", sensitive=True),
                     item(key="telegram.webhook_secret", label="Telegram Webhook Secret", description="回调验签密钥（严格脱敏）", effective_value=bool(s.telegram.webhook_secret and s.telegram.webhook_secret.get_secret_value()), env_var="AOC_TELEGRAM__WEBHOOK_SECRET", sensitive=True),
                 ],
@@ -2577,6 +2634,10 @@ def create_control_center_router(get_runtime) -> APIRouter:
                     item(key="runtime.max_wait_per_cycle_seconds", label="单周期最大等待任务 (s)", description="超出后任务转跨周期在途运行，不阻塞主循环", effective_value=s.runtime.max_wait_per_cycle_seconds, yaml_value=_nested_get(settings_yaml, "runtime", "max_wait_per_cycle_seconds"), default_value=120.0),
                     item(key="runtime.max_cycles", label="最大运行周期数", description="0 表示无限制持续自主运行", effective_value=s.runtime.max_cycles, yaml_value=_nested_get(settings_yaml, "runtime", "max_cycles"), default_value=0),
                     item(key="runtime.stale_active_goal_hours", label="僵尸活跃目标自动过期 (h)", description="无在途任务且超期未推进的 ACTIVE 目标自动归档为 ABANDONED", effective_value=s.runtime.stale_active_goal_hours, yaml_value=_nested_get(settings_yaml, "runtime", "stale_active_goal_hours"), default_value=12),
+                    item(key="kernel_v3.v6_sleep_consolidation_enabled", label="V6 睡眠记忆整理周期开关", description="空闲或超长清醒后执行有界可抢占的记忆/技能/工作区清理周期（V6.0 M4）", effective_value=s.kernel_v3.v6_sleep_consolidation_enabled, default_value=False, env_var="AOC_KERNEL_V3__V6_SLEEP_CONSOLIDATION_ENABLED"),
+                    item(key="kernel_v3.v6_sleep_min_interval_hours", label="睡眠整理最小冷却间隔 (h)", description="两次睡眠整理之间的最短间隔时长", effective_value=s.kernel_v3.v6_sleep_min_interval_hours, default_value=4.0, env_var="AOC_KERNEL_V3__V6_SLEEP_MIN_INTERVAL_HOURS"),
+                    item(key="kernel_v3.v6_sleep_max_awake_hours", label="最大连续清醒触发强制睡眠 (h)", description="超过该清醒时长后只要安全无在途即触发睡眠整理", effective_value=s.kernel_v3.v6_sleep_max_awake_hours, default_value=12.0, env_var="AOC_KERNEL_V3__V6_SLEEP_MAX_AWAKE_HOURS"),
+                    item(key="kernel_v3.v6_sleep_max_duration_seconds", label="睡眠整理最大预算时长 (s)", description="每次睡眠周期硬超时上限，到达后即收敛退出", effective_value=s.kernel_v3.v6_sleep_max_duration_seconds, default_value=120, env_var="AOC_KERNEL_V3__V6_SLEEP_MAX_DURATION_SECONDS"),
                 ],
             },
             {
@@ -3218,6 +3279,7 @@ def create_control_center_router(get_runtime) -> APIRouter:
                 "pending_queue": se_open,
                 "state": se_state,
             },
+            "v6_summary": await _collect_v6_summary_safe(rt),
         }
 
     @router.get("/v2/control-center/social")

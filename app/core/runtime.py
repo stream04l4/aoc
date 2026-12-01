@@ -13,6 +13,11 @@ from app.cognition.brain import CognitionBrain
 from app.cognition.gateway import LLMGateway, LLMGatewayInterface
 from app.cognition.interfaces import BrainInterface
 from app.cognition.meta_reflection import MetaReflectionManager
+from app.cognition.priority_arbiter import GoalPriorityArbiter
+from app.cognition.risk_assessor import DigitalRiskAssessor
+from app.cognition.sleep_consolidation import SleepConsolidationEngine
+from app.cognition.strategic_goals import StrategicGoalManager
+from app.cognition.value_evaluator import StrategicValueEvaluator
 from app.core.config import (
     EmbeddingSettings,
     LifecycleSettings,
@@ -218,6 +223,38 @@ class OrganismRuntime:
             enabled=self.settings.kernel_v3.human_outreach_enabled,
             cooldown_minutes=self.settings.kernel_v3.human_outreach_cooldown_minutes,
             topic_dedup_hours=self.settings.kernel_v3.human_outreach_topic_dedup_hours,
+            quiet_daily_digest_enabled=self.settings.kernel_v3.v6_quiet_daily_digest_enabled,
+        )
+        kv3 = self.settings.kernel_v3
+        self.priority_arbiter = GoalPriorityArbiter(
+            repo=self.repo,
+            lifecycle=None,
+            orchestrator=self.orchestrator,
+            directive_ttl_hours=kv3.v6_t1_directive_ttl_hours,
+            t2_quota_ratio=kv3.v6_strategic_goal_t2_quota_ratio,
+        )
+        self.strategic_goal_manager = StrategicGoalManager(
+            repo=self.repo,
+            max_active=kv3.v6_max_active_strategic_goals,
+        )
+        self.value_evaluator = StrategicValueEvaluator(
+            repo=self.repo,
+            high_value_threshold=kv3.v6_strategic_high_value_threshold,
+            prune_threshold=kv3.v6_strategic_prune_threshold,
+        )
+        self.risk_assessor = DigitalRiskAssessor(
+            repo=self.repo,
+            outbound_max_requests_per_hour=kv3.v6_outbound_max_requests_per_hour,
+            outbound_per_domain_rpm=kv3.v6_outbound_per_domain_rpm,
+        )
+        self.sleep_engine = SleepConsolidationEngine(
+            repo=self.repo,
+            workspace_root=self.settings.governance.workspace_root,
+            skill_registry=None,
+            value_evaluator=self.value_evaluator,
+            min_interval_hours=kv3.v6_sleep_min_interval_hours,
+            max_awake_hours=kv3.v6_sleep_max_awake_hours,
+            max_duration_seconds=kv3.v6_sleep_max_duration_seconds,
         )
         self.evolution_repo = EvolutionRepository(self.repo.db)
         self.entropy_sensor = EntropySensor(self.repo.db)
@@ -274,6 +311,9 @@ class OrganismRuntime:
             succession_manager=self.succession_manager,
             human_bridge=self.human_bridge,
             social_settings=self.settings.social,
+            priority_arbiter=self.priority_arbiter,
+            strategic_goal_manager=self.strategic_goal_manager,
+            sleep_engine=self.sleep_engine,
         )
         self.telegram_poller: TelegramPoller | None = None
         self.outbox = OutboxDispatcher(
@@ -574,6 +614,10 @@ class OrganismRuntime:
             )
             if self.telegram_webhook is not None:
                 self.telegram_webhook.self_edit_manager = self.self_edit_manager
+        self.priority_arbiter.lifecycle = self.lifecycle
+        self.sleep_engine.skill_registry = self.skill_registry
+        if self.telegram_webhook is not None:
+            self.telegram_webhook.lifecycle = self.lifecycle
         self.meta_reflection_manager = MetaReflectionManager(
             repo=self.repo,
             brain=self.brain,
@@ -593,6 +637,7 @@ class OrganismRuntime:
             self_edit_enabled=self.settings.kernel_v3.self_edit_enabled,
             self_edit_auto_approve_enabled=self.settings.kernel_v3.self_edit_auto_approve_enabled,
             self_edit_policy_mode=self.settings.kernel_v3.self_edit_policy_mode,
+            strategic_goal_manager=self.strategic_goal_manager,
         )
 
         self.finalizer = TaskFinalizer(
@@ -618,6 +663,9 @@ class OrganismRuntime:
             meta_reflection_manager=self.meta_reflection_manager,
             reproduction_quality_scoring_enabled=self.settings.kernel_v3.reproduction_quality_scoring_enabled,
             self_edit_manager=self.self_edit_manager,
+            strategic_goal_manager=self.strategic_goal_manager,
+            value_evaluator=self.value_evaluator,
+            priority_arbiter=self.priority_arbiter,
         )
 
         async def _handle_finalize_event(ev: dict[str, Any]) -> dict[str, Any]:
@@ -690,6 +738,11 @@ class OrganismRuntime:
             telegram_notifier=self.telegram_notifier,
             meta_reflection_manager=self.meta_reflection_manager,
             self_edit_manager=self.self_edit_manager,
+            priority_arbiter=self.priority_arbiter,
+            strategic_goal_manager=self.strategic_goal_manager,
+            value_evaluator=self.value_evaluator,
+            risk_assessor=self.risk_assessor,
+            sleep_engine=self.sleep_engine,
         )
         self.finalizer._on_learning = self.loop._record_learning_signal
         self.finalizer._on_prediction_error = self.loop._record_prediction_error
@@ -743,6 +796,9 @@ class OrganismRuntime:
                     succession_manager=self.succession_manager,
                     social_settings=self.settings.social,
                     self_edit_manager=self.self_edit_manager,
+                    priority_arbiter=self.priority_arbiter,
+                    strategic_goal_manager=self.strategic_goal_manager,
+                    sleep_engine=self.sleep_engine,
                 )
                 self.telegram_poller.start()
         logger.info("runtime.started", organism=self.settings.organism.name, organism_id=str(self.organism_id))

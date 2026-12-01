@@ -71,6 +71,12 @@ class GoalProposal(BaseModel):
     message_to_human: dict[str, Any] | None = None
     # V4.2: optional emergent multi-hop investigation action ({action, thread_key?, core_question?, initial_leads?})
     investigation_action: dict[str, Any] | None = None
+    # V6.0: strategic goal linkage, priority tier & derived goal proposal
+    strategic_goal_key: str | None = None
+    priority_tier: str | None = None
+    goal_level: str = "L3"
+    strategic_goal_proposal: dict[str, Any] | None = None
+    adopted_idea_key: str | None = None
     usage: LLMUsage = Field(default_factory=LLMUsage)
 
     @field_validator("predicted_ig")
@@ -194,6 +200,12 @@ class CognitiveContext(BaseModel):
     self_edit_enabled: bool = False
     self_edit_policy_mode: str = "strict"
     pending_self_edits: list[dict[str, Any]] = Field(default_factory=list)
+    # V6.0: Priority tier, strategic goals portfolio, T1 directives & T2 idea pool
+    priority_tier: str | None = None
+    strategic_goals: list[dict[str, Any]] = Field(default_factory=list)
+    selected_strategic_goal: dict[str, Any] | None = None
+    active_directives: list[dict[str, Any]] = Field(default_factory=list)
+    active_ideas: list[dict[str, Any]] = Field(default_factory=list)
     budget_remaining: dict[str, Any] = Field(default_factory=dict)
     active_goals: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -423,6 +435,7 @@ class MetaReflectionOutput(BaseModel):
     playbook_revision: dict[str, Any] | None = None
     skill_refactor_item: dict[str, Any] | None = None
     l2_upgrade_proposal: dict[str, Any] | None = None
+    strategic_goal_proposal: dict[str, Any] | None = None
     confidence: float = 0.7
     usage: LLMUsage = Field(default_factory=LLMUsage)
 

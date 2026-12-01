@@ -261,6 +261,36 @@ class CognitionBrain(BrainInterface):
             payload["self_edit_policy_mode"] = context.self_edit_policy_mode
             if context.pending_self_edits:
                 payload["pending_self_edits"] = context.pending_self_edits[:3]
+        v6_active = bool(
+            context.priority_tier
+            or context.strategic_goals
+            or context.selected_strategic_goal
+            or context.active_directives
+            or context.active_ideas
+        )
+        if v6_active:
+            if context.priority_tier:
+                payload["priority_tier"] = context.priority_tier
+            if context.strategic_goals:
+                payload["strategic_goals"] = context.strategic_goals[:4]
+            if context.selected_strategic_goal:
+                payload["selected_strategic_goal"] = context.selected_strategic_goal
+            if context.active_directives:
+                payload["active_directives"] = context.active_directives[:3]
+            if context.active_ideas:
+                payload["active_ideas"] = context.active_ideas[:5]
+            system_prompt += (
+                "\n\n[V6 PRIORITY & STRATEGIC GOAL HIERARCHY]\n"
+                "- If priority_tier == 'T1' and active_directives is non-empty, generate an actionable goal "
+                "fulfilling active_directives[0] immediately and set priority_tier='T1'.\n"
+                "- If selected_strategic_goal is provided, generate ONE concrete executable tactical goal "
+                "advancing its next_milestone and set strategic_goal_key=selected_strategic_goal.goal_key, "
+                "goal_level='L3'.\n"
+                "- If adopting an idea from active_ideas, set adopted_idea_key to that idea_key.\n"
+                "- Optionally set strategic_goal_proposal ({title, category, parent_drive, description, milestones}) "
+                "with category in {resource_margin, capability_leverage, verifiable_reputation, knowledge_map, resilience} "
+                "ONLY if a clear recurring gap justifies a multi-day derived goal.\n"
+            )
         proposal = await self._gateway.complete_structured(
             operation="generate_goal",
             system_prompt=system_prompt,
@@ -755,6 +785,8 @@ class CognitionBrain(BrainInterface):
             "expected benefit, rollback plan, and 3 clear options (<= 14 Chinese chars per label, mark recommended with '(推荐)'; "
             "do NOT include an '其它'/'Other' option as the system appends '其它答案' automatically).\n"
             "5. Keep internal thinking brief and output valid compact JSON directly.\n"
+            "6. Optionally set 'strategic_goal_proposal' ({title, category, parent_drive, description, milestones}) "
+            "ONLY when a recurring pattern clearly justifies a multi-day (1-7d) strategic goal.\n"
             + _UNTRUSTED_DATA_RULE
         )
 

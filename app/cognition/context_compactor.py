@@ -320,6 +320,27 @@ def compact_channels(channels: list[dict[str, Any]], *, max_items: int = 6) -> l
     return out
 
 
+def compact_strategic_goals(goals: list[dict[str, Any]], *, max_items: int = 4) -> list[dict[str, Any]]:
+    """Keep active V6 strategic goals compact (key, category, drive, value_tier, next milestone)."""
+    out: list[dict[str, Any]] = []
+    for g in (goals or [])[: max(1, int(max_items))]:
+        if not isinstance(g, dict):
+            continue
+        out.append(
+            {
+                "goal_key": g.get("goal_key"),
+                "title": _trim_text(g.get("title"), 100),
+                "category": g.get("category"),
+                "parent_drive": g.get("parent_drive"),
+                "value_tier": g.get("value_tier", "NEUTRAL"),
+                "value_score": g.get("value_score", 0.5),
+                "progress": g.get("progress"),
+                "next_milestone": g.get("next_milestone"),
+            }
+        )
+    return out
+
+
 def compact_interest_portfolio(items: list[dict[str, Any]], *, max_items: int = 6) -> list[dict[str, Any]]:
     """Keep active cross-cycle human/self-seeded interest portfolio entries compact for `generate_goal()`."""
     out: list[dict[str, Any]] = []

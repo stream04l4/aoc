@@ -281,6 +281,23 @@ class KernelV3Settings(BaseModel):
     self_edit_deploy_verify_required: bool = True
     self_edit_deploy_verify_cycles: int = 1
     self_edit_deploy_verify_timeout_seconds: int = 360
+    # V6.0: Priority Arbiter, Derived Strategic Goals, Deterministic Value Eval, High-Autonomy Risk Gate, Sleep Consolidation
+    v6_priority_arbiter_enabled: bool = False
+    v6_strategic_goals_enabled: bool = False
+    v6_max_active_strategic_goals: int = 4
+    v6_strategic_goal_t2_quota_ratio: float = 0.25
+    v6_value_evaluator_enabled: bool = False
+    v6_strategic_high_value_threshold: float = 0.70
+    v6_strategic_prune_threshold: float = 0.30
+    v6_self_risk_approval_enabled: bool = False
+    v6_outbound_max_requests_per_hour: int = 120
+    v6_outbound_per_domain_rpm: int = 12
+    v6_sleep_consolidation_enabled: bool = False
+    v6_sleep_min_interval_hours: float = 4.0
+    v6_sleep_max_awake_hours: float = 12.0
+    v6_sleep_max_duration_seconds: int = 120
+    v6_t1_directive_ttl_hours: float = 24.0
+    v6_quiet_daily_digest_enabled: bool = False
 
 
 class VerifierSettings(BaseModel):
