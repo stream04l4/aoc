@@ -298,6 +298,18 @@ class KernelV3Settings(BaseModel):
     v6_sleep_max_duration_seconds: int = 120
     v6_t1_directive_ttl_hours: float = 24.0
     v6_quiet_daily_digest_enabled: bool = False
+    # V6.1: Unified Idea Funnel & Blank-Slate Womb Incubator
+    v6_idea_first_enforced: bool = False
+    v6_self_evolution_t2_quota_ratio: float = 0.50
+    v61_womb_enabled: bool = False
+    v61_womb_auto_promote_enabled: bool = False
+    v61_birth_inheritance_enabled: bool = False
+    v61_max_births_per_day: int = 2
+    v61_min_hours_between_births: float = 4.0
+    v61_auto_push_on_birth: bool = False
+    v61_womb_max_repairs: int = 2
+    v61_womb_watchdog_seconds: int = 300
+    v61_womb_min_fitness_delta: float = 3.0
 
 
 class VerifierSettings(BaseModel):

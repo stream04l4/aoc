@@ -55,6 +55,7 @@ from app.storage.models import (
     StrategicGoalRow,
     SystemConfig,
     TaskLifecycleEvent,
+    WombIncubationRow,
     WorldEventRow,
     WorldEventSource,
     WorldState,
@@ -3105,6 +3106,125 @@ class StateRepository:
     async def get_latest_sleep_run(self) -> dict[str, Any] | None:
         rows = await self.list_sleep_runs(limit=1)
         return rows[0] if rows else None
+
+    @staticmethod
+    def _womb_incubation_dict(r: WombIncubationRow) -> dict[str, Any]:
+        return {
+            "id": str(r.id),
+            "embryo_key": r.embryo_key,
+            "proposal_key": r.proposal_key,
+            "source_idea_key": r.source_idea_key,
+            "parent_commit": r.parent_commit,
+            "embryo_commit": r.embryo_commit,
+            "embryo_branch": r.embryo_branch,
+            "generation": int(r.generation or 1),
+            "stage": r.stage,
+            "repair_attempts": int(r.repair_attempts or 0),
+            "container_name": r.container_name,
+            "db_schema": r.db_schema,
+            "api_port": r.api_port,
+            "worktree_path": r.worktree_path,
+            "workspace_path": r.workspace_path,
+            "blank_slate_report": dict(r.blank_slate_report or {}),
+            "parent_baseline_report": dict(r.parent_baseline_report or {}),
+            "embryo_trial_report": dict(r.embryo_trial_report or {}),
+            "fitness_comparison": dict(r.fitness_comparison or {}),
+            "rollback_tag": r.rollback_tag,
+            "rollback_image_tag": r.rollback_image_tag,
+            "watchdog_report": dict(r.watchdog_report or {}),
+            "birth_inheritance_report": dict(r.birth_inheritance_report or {}),
+            "failure_reason": r.failure_reason,
+            "started_at": r.started_at,
+            "finished_at": r.finished_at,
+            "updated_at": r.updated_at,
+        }
+
+    async def create_womb_incubation(
+        self,
+        *,
+        embryo_key: str,
+        proposal_key: str | None = None,
+        source_idea_key: str | None = None,
+        parent_commit: str = "",
+        embryo_commit: str = "",
+        embryo_branch: str = "evo/auto",
+        generation: int = 1,
+        stage: str = "FERTILIZED",
+        started_at: datetime | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        preserve = {"started_at", "finished_at", "updated_at"}
+        clean_extra = {k: (v if k in preserve else _jsonable(v)) for k, v in extra.items()}
+        now_dt = started_at or utcnow()
+        async with self.db.session() as s:
+            row = WombIncubationRow(
+                embryo_key=embryo_key,
+                proposal_key=proposal_key,
+                source_idea_key=source_idea_key,
+                parent_commit=parent_commit,
+                embryo_commit=embryo_commit,
+                embryo_branch=embryo_branch,
+                generation=int(generation),
+                stage=stage,
+                started_at=now_dt,
+                updated_at=now_dt,
+                **{k: v for k, v in clean_extra.items() if hasattr(WombIncubationRow, k)},
+            )
+            s.add(row)
+            await s.flush()
+            return self._womb_incubation_dict(row)
+
+    async def update_womb_incubation(self, embryo_key: str, **fields: Any) -> dict[str, Any] | None:
+        preserve = {"started_at", "finished_at", "updated_at"}
+        clean = {k: (v if k in preserve else _jsonable(v)) for k, v in fields.items()}
+        clean.setdefault("updated_at", utcnow())
+        async with self.db.session() as s:
+            row = (
+                await s.execute(select(WombIncubationRow).where(WombIncubationRow.embryo_key == embryo_key))
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            for k, v in clean.items():
+                if hasattr(row, k):
+                    setattr(row, k, v)
+            await s.flush()
+            return self._womb_incubation_dict(row)
+
+    async def get_womb_incubation(self, embryo_key: str) -> dict[str, Any] | None:
+        async with self.db.session() as s:
+            row = (
+                await s.execute(select(WombIncubationRow).where(WombIncubationRow.embryo_key == embryo_key))
+            ).scalar_one_or_none()
+            return self._womb_incubation_dict(row) if row is not None else None
+
+    async def list_womb_incubations(
+        self,
+        *,
+        stages: tuple[str, ...] | list[str] | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        async with self.db.session() as s:
+            q = select(WombIncubationRow)
+            if stages:
+                q = q.where(WombIncubationRow.stage.in_(list(stages)))
+            rows = (
+                await s.execute(q.order_by(WombIncubationRow.started_at.desc()).limit(limit))
+            ).scalars().all()
+            return [self._womb_incubation_dict(r) for r in rows]
+
+    async def count_births_since(self, since: datetime) -> int:
+        async with self.db.session() as s:
+            cnt = (
+                await s.execute(
+                    select(func.count())
+                    .select_from(WombIncubationRow)
+                    .where(
+                        WombIncubationRow.stage == "BORN",
+                        WombIncubationRow.finished_at >= since,
+                    )
+                )
+            ).scalar_one()
+            return int(cnt or 0)
 
 
 def day_start(now: datetime | None = None) -> datetime:

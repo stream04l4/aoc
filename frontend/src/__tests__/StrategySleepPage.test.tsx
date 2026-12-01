@@ -26,7 +26,8 @@ describe('V6.0 StrategySleepPage UI', () => {
             open_directives_count: 1,
             open_ideas_count: 1,
             open_directives: [{ directive_key: 'dir:abc1', text: 'Inspect logs', sender: 'joel' }],
-            open_ideas: [{ idea_key: 'idea:xyz1', text: 'Explore Rust macros', sender: 'joel' }],
+            open_ideas: [{ idea_key: 'idea:xyz1', text: 'Explore Rust macros', origin: 'self_evolution', category: 'self_evolution', recurrence_count: 2, status: 'open', sender: 'aoc:meta_reflection' }],
+            recent_ideas: [{ idea_key: 'idea:xyz1', text: 'Explore Rust macros', origin: 'self_evolution', category: 'self_evolution', recurrence_count: 2, status: 'open', sender: 'aoc:meta_reflection' }],
             strategic_goals_summary: { total: 1, by_status: { ACTIVE: 1 } },
             latest_sleep_run: {
               run_key: 'sleep:20261201_170000_aa11',
@@ -113,6 +114,9 @@ describe('V6.0 StrategySleepPage UI', () => {
     expect(screen.getByText('0.782')).toBeInTheDocument();
     expect(screen.getByText('sleep:20261201_170000_aa11')).toBeInTheDocument();
     expect(screen.getByText('技能 2 · 规则 1')).toBeInTheDocument();
+    expect(screen.getByText('×2')).toBeInTheDocument();
+    fireEvent.click(screen.getAllByText('自进化')[0]);
+    expect(screen.getByText('Explore Rust macros')).toBeInTheDocument();
   });
 
   it('renders V6.0 quick-status banner on OverviewPage and navigates to strategy page', () => {

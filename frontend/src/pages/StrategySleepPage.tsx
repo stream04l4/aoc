@@ -39,11 +39,29 @@ const DRIVE_META: { key: 'survival' | 'reproduction' | 'curiosity'; label: strin
 ];
 
 const CATEGORY_LABELS: Record<string, string> = {
+  self_evolution: '自我进化',
   resource_margin: '资源余量',
   capability_leverage: '能力复利',
   verifiable_reputation: '可验收信誉',
   knowledge_map: '知识地图',
   resilience: '系统韧性',
+};
+
+const IDEA_ORIGIN_FILTERS: { id: string; label: string }[] = [
+  { id: 'all', label: '全部来源' },
+  { id: 'self_evolution', label: '自进化' },
+  { id: 'meta_reflection', label: '元反思' },
+  { id: 'self_curiosity', label: '自主思考' },
+  { id: 'human_chat', label: '对话提取' },
+  { id: 'human_manual', label: '人工投喂' },
+];
+
+const ORIGIN_LABELS: Record<string, string> = {
+  self_evolution: '自进化',
+  meta_reflection: '元反思',
+  self_curiosity: '自主思考',
+  human_chat: '对话提取',
+  human_manual: '人工投喂',
 };
 
 const TIER_DESCS: Record<string, string> = {
@@ -87,6 +105,8 @@ export function StrategySleepPage({
   const [sgMilestones, setSgMilestones] = useState('');
   const [dirText, setDirText] = useState('');
   const [ideaText, setIdeaText] = useState('');
+  const [ideaCategory, setIdeaCategory] = useState('self_evolution');
+  const [ideaOriginFilter, setIdeaOriginFilter] = useState('all');
 
   const canControl = hasScope(principal, 'control');
 
@@ -223,7 +243,10 @@ export function StrategySleepPage({
         setDirText('');
         setActionMsg('已写入 T1 人工明确指令并唤醒思考循环。');
       } else {
-        await apiRequest('/v6/ideas', { method: 'POST', body: { text: txt, sender: principal.name } });
+        await apiRequest('/v6/ideas', {
+          method: 'POST',
+          body: { text: txt, sender: principal.name, origin: 'human_manual', category: ideaCategory },
+        });
         setIdeaText('');
         setActionMsg('已收录至 T2 想法池。');
       }
@@ -641,37 +664,107 @@ export function StrategySleepPage({
         </Card>
 
         <Card>
-          <CardHeader title="T2 长期探索想法池" subtitle="不打断日常调度，在探索与睡眠整理时吸收采纳或去重归档" icon={<Lightbulb className="h-4 w-4" />} />
+          <CardHeader
+            title="T2 统一想法池（行动皆源于想法）"
+            subtitle="汇聚自进化、元反思、大脑思考与对话灵感；默认向自我进化倾斜算力"
+            icon={<Lightbulb className="h-4 w-4" />}
+          />
           <div className="p-4 space-y-3">
             {canControl && (
-              <form onSubmit={(e) => handleSubmitQueue('idea', e)} className="flex gap-2">
+              <form onSubmit={(e) => handleSubmitQueue('idea', e)} className="flex flex-wrap gap-2">
+                <select
+                  aria-label="想法分类"
+                  value={ideaCategory}
+                  onChange={(e) => setIdeaCategory(e.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value="self_evolution">自我进化</option>
+                  <option value="capability_leverage">能力复利</option>
+                  <option value="resilience">系统韧性</option>
+                  <option value="knowledge_map">知识探索</option>
+                </select>
                 <input
                   type="text"
-                  placeholder="记录一个长期探索想法或改进方向..."
+                  placeholder="记录一个改进或探索想法..."
                   value={ideaText}
                   onChange={(e) => setIdeaText(e.target.value)}
-                  className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  className="flex-1 min-w-[180px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                 />
                 <Button type="submit" size="sm" variant="secondary" disabled={busyKey === 'queue:idea'}>
                   投入想法池
                 </Button>
               </form>
             )}
-            {(overview?.open_ideas || []).length === 0 ? (
-              <div className="text-xs text-slate-400">想法池当前为空。</div>
-            ) : (
-              <ul className="space-y-2">
-                {(overview?.open_ideas || []).map((it: any) => (
-                  <li key={it.idea_key} className="rounded-lg border border-slate-200/80 p-2.5 text-xs dark:border-slate-800">
-                    <div className="flex items-center justify-between text-[11px] text-slate-500">
-                      <span className="font-mono">{it.idea_key}</span>
-                      <span>{it.sender} · {formatTime(it.created_at)}</span>
-                    </div>
-                    <div className="mt-1 text-slate-800 dark:text-slate-200">{it.text}</div>
-                  </li>
-                ))}
-              </ul>
-            )}
+            <div className="flex flex-wrap gap-1.5">
+              {IDEA_ORIGIN_FILTERS.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setIdeaOriginFilter(f.id)}
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                    ideaOriginFilter === f.id
+                      ? 'bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 border border-cyan-500/40'
+                      : 'bg-slate-100 text-slate-500 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-400 border border-transparent'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            {(() => {
+              const allIdeas: any[] =
+                Array.isArray(overview?.recent_ideas) && overview.recent_ideas.length > 0
+                  ? overview.recent_ideas
+                  : overview?.open_ideas || [];
+              const filteredIdeas =
+                ideaOriginFilter === 'all'
+                  ? allIdeas
+                  : allIdeas.filter((it: any) => String(it.origin || 'human_manual') === ideaOriginFilter);
+              if (filteredIdeas.length === 0) {
+                return <div className="text-xs text-slate-400">当前筛选下暂无想法记录。</div>;
+              }
+              return (
+                <ul className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {filteredIdeas.map((it: any) => {
+                    const originKey = String(it.origin || 'human_manual');
+                    const catKey = String(it.category || '');
+                    const recCount = Number(it.recurrence_count || 1);
+                    return (
+                      <li key={it.idea_key} className="rounded-lg border border-slate-200/80 p-2.5 text-xs dark:border-slate-800">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-slate-500">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono">{it.idea_key}</span>
+                            <span className="rounded bg-violet-500/12 px-1.5 py-0.5 text-[10px] text-violet-700 dark:text-violet-300">
+                              {ORIGIN_LABELS[originKey] || originKey}
+                            </span>
+                            {catKey && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] dark:bg-slate-800">
+                                {CATEGORY_LABELS[catKey] || catKey}
+                              </span>
+                            )}
+                            {recCount > 1 && (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-mono text-amber-600 dark:text-amber-300">
+                                ×{recCount}
+                              </span>
+                            )}
+                            <StatusBadge value={it.status || 'open'} />
+                          </div>
+                          <span>{it.sender} · {formatTime(it.created_at)}</span>
+                        </div>
+                        <div className="mt-1 text-slate-800 dark:text-slate-200">{it.text}</div>
+                        {(it.strategic_goal_key || it.linked_proposal_key || (it.linked_goal_ids && it.linked_goal_ids.length > 0)) && (
+                          <div className="mt-1 flex flex-wrap gap-2 text-[10px] font-mono text-cyan-600 dark:text-cyan-400">
+                            {it.strategic_goal_key && <span>→ 战略目标:{it.strategic_goal_key}</span>}
+                            {it.linked_proposal_key && <span>→ 进化提案:{it.linked_proposal_key}</span>}
+                            {it.linked_goal_ids?.length > 0 && <span>→ 关联任务 {it.linked_goal_ids.length} 个</span>}
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              );
+            })()}
           </div>
         </Card>
       </div>

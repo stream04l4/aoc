@@ -135,6 +135,25 @@ class IdeaCreateRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=1000)
     sender: str = "joel"
     domain: str = ""
+    origin: str | None = None
+    category: str = ""
+    rationale: str = ""
+    expected_gain: str = ""
+
+
+class WombTriggerRequest(BaseModel):
+    git_ref: str = "evo/auto"
+    proposal_key: str | None = None
+    source_idea_key: str | None = None
+    baseline_only: bool = False
+    force_refresh_baseline: bool = False
+    run_cycles: int = Field(default=2, ge=1, le=5)
+    timeout_seconds: int = Field(default=360, ge=60, le=900)
+
+
+class WombRollbackApiRequest(BaseModel):
+    rollback_tag: str = ""
+    reason: str = "operator_rollback"
 
 
 class StrategicGoalActionRequest(BaseModel):
@@ -1151,13 +1170,19 @@ def create_app(
 
     @app.get("/v6/ideas")
     async def list_ideas_v6(
-        limit: int = 20,
+        limit: int = 30,
+        status: str | None = None,
+        origin: str | None = None,
         _: Principal = Depends(require_scope(SCOPE_READ)),
     ) -> list[dict[str, Any]]:
         rt = _rt()
         arb = getattr(rt, "priority_arbiter", None)
+        eff_limit = min(max(limit, 1), 100)
         if arb is not None:
-            return await arb.list_open_ideas(limit=min(max(limit, 1), 100))
+            if (status and status.strip().lower() != "open") or origin:
+                statuses = None if (not status or status.strip().lower() == "all") else (status.strip().lower(),)
+                return await arb.list_ideas(statuses=statuses, origin=origin, limit=eff_limit)
+            return await arb.list_open_ideas(limit=eff_limit)
         return await rt.repo.list_world_items(kind="idea_pool", status="open")
 
     @app.post("/v6/ideas")
@@ -1175,6 +1200,10 @@ def create_app(
                 sender=req.sender,
                 source="api",
                 domain=req.domain,
+                origin=req.origin or "human_manual",
+                category=req.category,
+                rationale=req.rationale,
+                expected_gain=req.expected_gain,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1294,10 +1323,13 @@ def create_app(
         halt_state: dict[str, Any] = {}
         open_directives: list[dict[str, Any]] = []
         open_ideas: list[dict[str, Any]] = []
+        recent_ideas: list[dict[str, Any]] = []
         if arb is not None:
             halted, halt_state = await arb.is_halted()
             open_directives = await arb.list_open_directives(limit=20)
             open_ideas = await arb.list_open_ideas(limit=20)
+            if hasattr(arb, "list_ideas"):
+                recent_ideas = await arb.list_ideas(limit=30)
         sg_rows = await rt.repo.list_strategic_goals(limit=50)
         by_status: dict[str, int] = {}
         for g in sg_rows:
@@ -1318,6 +1350,11 @@ def create_app(
                 "v6_self_risk_approval_enabled": bool(kv3.v6_self_risk_approval_enabled),
                 "v6_sleep_consolidation_enabled": bool(kv3.v6_sleep_consolidation_enabled),
                 "v6_quiet_daily_digest_enabled": bool(kv3.v6_quiet_daily_digest_enabled),
+                "v6_idea_first_enforced": bool(kv3.v6_idea_first_enforced),
+                "v6_self_evolution_t2_quota_ratio": float(kv3.v6_self_evolution_t2_quota_ratio),
+                "v61_womb_enabled": bool(kv3.v61_womb_enabled),
+                "v61_womb_auto_promote_enabled": bool(kv3.v61_womb_auto_promote_enabled),
+                "v61_birth_inheritance_enabled": bool(kv3.v61_birth_inheritance_enabled),
             },
             "halted": halted,
             "halt_state": halt_state,
@@ -1325,6 +1362,7 @@ def create_app(
             "open_ideas_count": len(open_ideas),
             "open_directives": open_directives[:10],
             "open_ideas": open_ideas[:10],
+            "recent_ideas": recent_ideas[:30],
             "strategic_goals_summary": {
                 "total": len(sg_rows),
                 "by_status": by_status,
@@ -1333,6 +1371,120 @@ def create_app(
             "latest_sleep_run": latest_sleep,
             "recent_sleep_runs": sleep_runs,
         }
+
+    # ── V6.1 Blank-Slate Womb Incubator & Birth Inheritance APIs ──────────
+    @app.get("/v6/womb/overview")
+    async def get_womb_overview_v61(
+        limit: int = 20,
+        _: Principal = Depends(require_scope(SCOPE_READ)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        kv3 = rt.settings.kernel_v3
+        orch = getattr(rt, "womb_orchestrator", None)
+        incubations = await rt.repo.list_womb_incubations(limit=min(max(limit, 1), 100))
+        active_inc = next(
+            (x for x in incubations if x.get("stage") in {"FERTILIZED", "INCUBATING", "REPAIRING", "EVALUATING", "BIRTHING", "WATCHDOG"}),
+            None,
+        )
+        baseline = await orch.get_cached_parent_baseline() if orch is not None else None
+        quota = await orch.get_quota_and_cooldown() if orch is not None else {
+            "births_today": 0,
+            "max_births_per_day": int(kv3.v61_max_births_per_day),
+            "can_auto_promote": False,
+        }
+        inh_rows = await rt.repo.list_world_items(kind="birth_inheritance_state")
+        inh_state = next(
+            (dict(r.get("value") or {}) for r in inh_rows if r.get("key") == "primary" and isinstance(r.get("value"), dict)),
+            None,
+        )
+        return {
+            "read_only": True,
+            "enabled": bool(kv3.v61_womb_enabled),
+            "auto_promote_enabled": bool(kv3.v61_womb_auto_promote_enabled),
+            "birth_inheritance_enabled": bool(kv3.v61_birth_inheritance_enabled),
+            "auto_push_on_birth": bool(kv3.v61_auto_push_on_birth),
+            "active_incubation": active_inc,
+            "parent_baseline": baseline,
+            "quota": quota,
+            "latest_birth_inheritance": inh_state,
+            "incubations": incubations,
+        }
+
+    @app.get("/v6/womb/incubations/{embryo_key}")
+    async def get_womb_incubation_v61(
+        embryo_key: str,
+        _: Principal = Depends(require_scope(SCOPE_READ)),
+    ) -> dict[str, Any]:
+        row = await _rt().repo.get_womb_incubation(embryo_key)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Womb incubation '{embryo_key}' not found")
+        return row
+
+    @app.post("/v6/womb/trigger")
+    async def trigger_womb_v61(
+        req: WombTriggerRequest = WombTriggerRequest(),
+        _: Principal = Depends(require_scope(SCOPE_CONTROL)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        orch = getattr(rt, "womb_orchestrator", None)
+        if orch is None:
+            raise HTTPException(status_code=503, detail="V6.1 WombOrchestrator is not initialized (requires verifier UDS)")
+        try:
+            if req.baseline_only:
+                base = await orch.ensure_parent_baseline(
+                    run_cycles=req.run_cycles,
+                    timeout_seconds=req.timeout_seconds,
+                    force_refresh=req.force_refresh_baseline,
+                )
+                return {"ok": True, "baseline": base}
+            res = await orch.incubate_candidate(
+                proposal_key=req.proposal_key,
+                git_ref=req.git_ref,
+                source_idea_key=req.source_idea_key,
+                run_cycles=req.run_cycles,
+                timeout_seconds=req.timeout_seconds,
+            )
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Womb execution failed: {exc}") from exc
+
+    @app.post("/v6/womb/abort/{embryo_key}")
+    async def abort_womb_v61(
+        embryo_key: str,
+        _: Principal = Depends(require_scope(SCOPE_CONTROL)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        verifier = getattr(rt, "candidate_verifier", None)
+        if verifier is None:
+            raise HTTPException(status_code=503, detail="CandidateVerifier client is not initialized")
+        res = await verifier.womb_abort(embryo_key)
+        await rt.repo.update_womb_incubation(
+            embryo_key,
+            stage="ABORTED",
+            failure_reason="Aborted via Control Center API",
+        )
+        return {"ok": res.ok, **res.model_dump(mode="json")}
+
+    @app.post("/v6/womb/rollback")
+    async def rollback_womb_v61(
+        req: WombRollbackApiRequest = WombRollbackApiRequest(),
+        _: Principal = Depends(require_scope(SCOPE_CONTROL)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        verifier = getattr(rt, "candidate_verifier", None)
+        if verifier is None:
+            raise HTTPException(status_code=503, detail="CandidateVerifier client is not initialized")
+        from app.verifier.protocol import WombRollbackRequest
+
+        try:
+            res = await verifier.womb_rollback(WombRollbackRequest(rollback_tag=req.rollback_tag, reason=req.reason))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not res.rolled_back:
+            raise HTTPException(status_code=400, detail=res.error or "Rollback failed")
+        return res.model_dump(mode="json")
 
     # V2.1 AOC Control Center read-only API router (enforces Bearer Token + SCOPE_READ)
     app.include_router(create_control_center_router(_rt))

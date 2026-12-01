@@ -302,6 +302,7 @@ class OrganismRuntime:
             snapshots_dir=Path(self.settings.evolution.instances_root) / "snapshots",
             parent_sleep_fn=_retire_active_parent,
         )
+        self.womb_orchestrator: Any = None
         self.telegram_webhook = TelegramWebhookHandler(
             self.settings.telegram,
             self.approval_service,
@@ -314,6 +315,7 @@ class OrganismRuntime:
             priority_arbiter=self.priority_arbiter,
             strategic_goal_manager=self.strategic_goal_manager,
             sleep_engine=self.sleep_engine,
+            womb_orchestrator=self.womb_orchestrator,
         )
         self.telegram_poller: TelegramPoller | None = None
         self.outbox = OutboxDispatcher(
@@ -573,6 +575,28 @@ class OrganismRuntime:
                 timeout_seconds=self.settings.verifier.timeout_seconds,
             )
 
+        self.womb_orchestrator = None
+        kv3 = self.settings.kernel_v3
+        if self.candidate_verifier is not None:
+            from app.evolution.womb_orchestrator import WombOrchestrator
+
+            self.womb_orchestrator = WombOrchestrator(
+                state_repo=self.repo,
+                verifier_client=self.candidate_verifier,
+                priority_arbiter=self.priority_arbiter,
+                repo_root=self.settings.evolution.repo_root,
+                enabled=bool(kv3.v61_womb_enabled),
+                auto_promote_enabled=bool(kv3.v61_womb_auto_promote_enabled),
+                max_births_per_day=int(kv3.v61_max_births_per_day),
+                min_hours_between_births=float(kv3.v61_min_hours_between_births),
+                auto_push_on_birth=bool(kv3.v61_auto_push_on_birth),
+                max_repairs=int(kv3.v61_womb_max_repairs),
+                watchdog_seconds=int(kv3.v61_womb_watchdog_seconds),
+                min_fitness_delta=float(kv3.v61_womb_min_fitness_delta),
+            )
+            if self.telegram_webhook is not None:
+                self.telegram_webhook.womb_orchestrator = self.womb_orchestrator
+
         if self.settings.kernel_v3.self_edit_enabled:
             from app.evolution.self_edit import SelfEditManager
 
@@ -611,7 +635,11 @@ class OrganismRuntime:
                 deploy_verify_required=self.settings.kernel_v3.self_edit_deploy_verify_required,
                 deploy_verify_cycles=self.settings.kernel_v3.self_edit_deploy_verify_cycles,
                 deploy_verify_timeout_seconds=self.settings.kernel_v3.self_edit_deploy_verify_timeout_seconds,
+                womb_orchestrator=self.womb_orchestrator,
+                womb_enabled=bool(self.settings.kernel_v3.v61_womb_enabled),
             )
+            if self.womb_orchestrator is not None:
+                self.womb_orchestrator.self_edit_manager = self.self_edit_manager
             if self.telegram_webhook is not None:
                 self.telegram_webhook.self_edit_manager = self.self_edit_manager
         self.priority_arbiter.lifecycle = self.lifecycle
@@ -638,6 +666,7 @@ class OrganismRuntime:
             self_edit_auto_approve_enabled=self.settings.kernel_v3.self_edit_auto_approve_enabled,
             self_edit_policy_mode=self.settings.kernel_v3.self_edit_policy_mode,
             strategic_goal_manager=self.strategic_goal_manager,
+            priority_arbiter=self.priority_arbiter,
         )
 
         self.finalizer = TaskFinalizer(
@@ -749,6 +778,25 @@ class OrganismRuntime:
         if self.world_pipeline is not None and (self._sensors_cfg or {}).get("sources"):
             await self.world_pipeline.sync_configured_sources(self._sensors_cfg["sources"])
         recovery = await self.loop.recover()
+        self.birth_inheritance_report: dict[str, Any] = {"skipped": True}
+        if self.settings.kernel_v3.v61_birth_inheritance_enabled:
+            try:
+                from app.evolution.birth_inheritance import BirthInheritanceHook
+
+                hook = BirthInheritanceHook(
+                    repo=self.repo,
+                    skill_registry=self.skill_registry,
+                    priority_arbiter=self.priority_arbiter,
+                    memory_manager=self.memory,
+                    self_model=self.self_model,
+                    repo_root=self.settings.evolution.repo_root,
+                    workspace_root=self.settings.governance.workspace_root,
+                    schema_name=self.settings.database.schema_name,
+                )
+                self.birth_inheritance_report = await hook.run_if_new_generation()
+            except Exception as exc:
+                logger.warning("runtime.birth_inheritance_failed", error=str(exc))
+                self.birth_inheritance_report = {"skipped": False, "error": str(exc)}
         self.scheduler = OrganismScheduler(self.loop, self.lifecycle, self.settings.runtime)
         if start_scheduler:
             self.outbox.start()
@@ -815,6 +863,7 @@ class OrganismRuntime:
                     priority_arbiter=self.priority_arbiter,
                     strategic_goal_manager=self.strategic_goal_manager,
                     sleep_engine=self.sleep_engine,
+                    womb_orchestrator=self.womb_orchestrator,
                 )
                 self.telegram_poller.start()
         logger.info("runtime.started", organism=self.settings.organism.name, organism_id=str(self.organism_id))

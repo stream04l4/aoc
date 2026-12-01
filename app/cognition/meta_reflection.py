@@ -110,6 +110,7 @@ class MetaReflectionManager:
         self_edit_auto_approve_enabled: bool = False,
         self_edit_policy_mode: str = "strict",
         strategic_goal_manager: Any = None,
+        priority_arbiter: Any = None,
     ) -> None:
         self.repo = repo
         self.brain = brain
@@ -131,6 +132,7 @@ class MetaReflectionManager:
         self.self_edit_auto_approve_enabled = bool(self_edit_auto_approve_enabled)
         self.self_edit_policy_mode = str(self_edit_policy_mode or "strict").strip().lower() or "strict"
         self.strategic_goal_manager = strategic_goal_manager
+        self.priority_arbiter = priority_arbiter
 
     async def get_state(self) -> dict[str, Any]:
         rows = await self.repo.list_world_items(kind="meta_reflection_state")
@@ -888,6 +890,59 @@ class MetaReflectionManager:
                 strategic_goal_outcome = {"proposed": True, "created": False, "error": str(exc)[:200]}
                 logger.warning("meta_reflection.strategic_goal_propose_failed", error=str(exc))
 
+        # V6.1: Emit 1-2 actionable improvement ideas into the unified idea pool
+        ideas_emitted: list[dict[str, Any]] = []
+        if self.priority_arbiter is not None and hasattr(self.priority_arbiter, "enqueue_idea"):
+            candidate_ideas: list[tuple[str, str, str]] = []
+            if isinstance(output.l2_upgrade_proposal, dict) and str(output.l2_upgrade_proposal.get("title") or "").strip():
+                candidate_ideas.append(
+                    (
+                        str(output.l2_upgrade_proposal.get("title") or "").strip(),
+                        "self_evolution",
+                        str(output.l2_upgrade_proposal.get("reason") or output.diagnosis_summary or ""),
+                    )
+                )
+            if isinstance(output.skill_refactor_item, dict) and str(output.skill_refactor_item.get("reason") or "").strip():
+                sk_name = str(output.skill_refactor_item.get("canonical_name") or output.skill_refactor_item.get("skill_key") or "skill")
+                candidate_ideas.append(
+                    (
+                        f"优化技能 {sk_name}：{str(output.skill_refactor_item.get('reason') or '').strip()[:120]}",
+                        "capability_leverage",
+                        str(output.skill_refactor_item.get("target_generalization") or output.diagnosis_summary or ""),
+                    )
+                )
+            for rc in (output.root_causes or [])[:2]:
+                clean_rc = str(rc or "").strip()
+                if clean_rc and len(candidate_ideas) < 2:
+                    candidate_ideas.append(
+                        (
+                            f"元反思改进：{clean_rc[:140]}",
+                            "self_evolution",
+                            str(output.diagnosis_summary or "")[:300],
+                        )
+                    )
+            for idx_i, (i_text, i_cat, i_rat) in enumerate(candidate_ideas[:2]):
+                try:
+                    enq = await self.priority_arbiter.enqueue_idea(
+                        i_text,
+                        sender="aoc:meta_reflection",
+                        source="meta_reflection",
+                        origin="meta_reflection",
+                        category=i_cat,
+                        focus_weight=1.25 if i_cat == "self_evolution" else 1.1,
+                        rationale=i_rat,
+                        now=cur_now,
+                    )
+                    ideas_emitted.append(enq)
+                    if self.strategic_goal_manager is not None and hasattr(self.priority_arbiter, "maybe_promote_recurring_idea"):
+                        await self.priority_arbiter.maybe_promote_recurring_idea(
+                            enq,
+                            self.strategic_goal_manager,
+                            now=cur_now,
+                        )
+                except Exception as exc:
+                    logger.warning("meta_reflection.enqueue_idea_failed", idx=idx_i, error=str(exc))
+
         reflection_count = int(prev_state.get("reflection_count") or 0) + 1
         last_pb_domain = prev_state.get("last_applied_playbook_domain")
         if playbook_outcome.get("saved") and playbook_outcome.get("domain"):
@@ -973,6 +1028,7 @@ class MetaReflectionManager:
             "refactor_outcome": refactor_outcome,
             "l2_outcome": l2_outcome,
             "attribution_impact": attribution_impact,
+            "ideas_emitted": len(ideas_emitted),
             "unresolved_pain_score": pain_score,
             "reflection_count": reflection_count,
         }

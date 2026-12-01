@@ -77,6 +77,8 @@ class GoalProposal(BaseModel):
     goal_level: str = "L3"
     strategic_goal_proposal: dict[str, Any] | None = None
     adopted_idea_key: str | None = None
+    # V6.1: new candidate ideas spotted while generating goals ({text, category?, rationale?, expected_gain?})
+    new_ideas: list[dict[str, Any]] = Field(default_factory=list)
     usage: LLMUsage = Field(default_factory=LLMUsage)
 
     @field_validator("predicted_ig")
@@ -206,6 +208,8 @@ class CognitiveContext(BaseModel):
     selected_strategic_goal: dict[str, Any] | None = None
     active_directives: list[dict[str, Any]] = Field(default_factory=list)
     active_ideas: list[dict[str, Any]] = Field(default_factory=list)
+    idea_first_enforced: bool = False
+    self_evolution_t2_quota_ratio: float = 0.50
     budget_remaining: dict[str, Any] = Field(default_factory=dict)
     active_goals: list[dict[str, Any]] = Field(default_factory=list)
 

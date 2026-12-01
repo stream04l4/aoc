@@ -908,3 +908,39 @@ class SleepConsolidationRunRow(Base):
     summary: Mapped[dict] = mapped_column(JsonType, default=dict)
     started_at: Mapped[datetime] = mapped_column(TS, default=_now)
     ended_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+
+
+# ── V6.1 Blank-slate womb incubations (per-schema, blank in offspring) ──────
+class WombIncubationRow(Base):
+    __tablename__ = "womb_incubations"
+    __table_args__ = (
+        Index("ix_womb_incubations_stage", "stage"),
+        Index("ix_womb_incubations_started", "started_at"),
+    )
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    embryo_key: Mapped[str] = mapped_column(String(64), unique=True)
+    proposal_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_idea_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parent_commit: Mapped[str] = mapped_column(String(64), default="")
+    embryo_commit: Mapped[str] = mapped_column(String(64), default="")
+    embryo_branch: Mapped[str] = mapped_column(String(96), default="evo/auto")
+    generation: Mapped[int] = mapped_column(Integer, default=1)
+    stage: Mapped[str] = mapped_column(String(24), default="FERTILIZED")
+    repair_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    container_name: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    db_schema: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    api_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    worktree_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    workspace_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    blank_slate_report: Mapped[dict] = mapped_column(JsonType, default=dict)
+    parent_baseline_report: Mapped[dict] = mapped_column(JsonType, default=dict)
+    embryo_trial_report: Mapped[dict] = mapped_column(JsonType, default=dict)
+    fitness_comparison: Mapped[dict] = mapped_column(JsonType, default=dict)
+    rollback_tag: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    rollback_image_tag: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    watchdog_report: Mapped[dict] = mapped_column(JsonType, default=dict)
+    birth_inheritance_report: Mapped[dict] = mapped_column(JsonType, default=dict)
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(TS, default=_now)
+    finished_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(TS, default=_now, onupdate=_now)

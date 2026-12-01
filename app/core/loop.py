@@ -659,21 +659,43 @@ class AutonomousLoop:
                         logger.warning("cycle.v6_strategic_goals_load_degraded", error=str(exc))
 
                 recent_t2_ratio = 0.0
-                if v6_active_strategic_goals:
-                    try:
-                        recent_12 = await self.repo.list_goals(limit=12)
-                        non_t1 = [g for g in recent_12 if g.get("priority_tier") != "T1"]
-                        if non_t1:
+                recent_t2_self_evo_ratio = 0.0
+                try:
+                    recent_12 = await self.repo.list_goals(limit=12)
+                    non_t1 = [g for g in recent_12 if g.get("priority_tier") != "T1"]
+                    if non_t1:
+                        if v6_active_strategic_goals:
                             recent_t2_ratio = sum(1 for g in non_t1 if g.get("strategic_goal_key")) / float(len(non_t1))
-                    except Exception:
-                        recent_t2_ratio = 0.0
+                        recent_t2_self_evo_ratio = sum(
+                            1
+                            for g in non_t1
+                            if (
+                                (isinstance(g.get("expected_outcome"), dict) and g["expected_outcome"].get("idea_origin") in {"self_evolution", "meta_reflection"})
+                                or "自编辑" in str(g.get("title") or "")
+                                or "evolution" in str(g.get("title") or "").lower()
+                            )
+                        ) / float(len(non_t1))
+                except Exception:
+                    recent_t2_ratio = 0.0
+                    recent_t2_self_evo_ratio = 0.0
+
+                v6_arb_open_ideas: list[dict[str, Any]] = []
+                if kv3_arb.v6_priority_arbiter_enabled and self.priority_arbiter is not None:
+                    try:
+                        v6_arb_open_ideas = await self.priority_arbiter.list_open_ideas(limit=10)
+                    except Exception as exc:
+                        logger.warning("cycle.v6_arb_ideas_load_degraded", error=str(exc))
 
                 if self.priority_arbiter is not None:
                     v6_decision = await self.priority_arbiter.arbitrate(
                         drive_states=pre_drives,
                         drive_decision=decision,
                         active_strategic_goals=v6_active_strategic_goals,
+                        open_ideas=v6_arb_open_ideas,
                         recent_t2_strategic_ratio=recent_t2_ratio,
+                        recent_t2_self_evo_ratio=recent_t2_self_evo_ratio,
+                        self_evolution_quota_ratio=kv3_arb.v6_self_evolution_t2_quota_ratio,
+                        idea_first_enforced=kv3_arb.v6_idea_first_enforced,
                         has_inflight_tasks=bool(inflight_ids),
                         sleep_due=sleep_due,
                         now=now,
@@ -930,6 +952,24 @@ class AutonomousLoop:
             if kv3.self_edit_enabled and self.self_edit_manager is not None:
                 try:
                     pending_self_edits = await self.self_edit_manager.list_pending_self_edits(limit=3)
+                    if kv3.v6_priority_arbiter_enabled and self.priority_arbiter is not None:
+                        for se in pending_self_edits:
+                            se_title = str(se.get("title") or "").strip()
+                            if not se_title:
+                                continue
+                            try:
+                                await self.priority_arbiter.enqueue_idea(
+                                    se_title,
+                                    sender="aoc:self_edit",
+                                    source="self_edit_queue",
+                                    origin="self_evolution",
+                                    category="self_evolution",
+                                    focus_weight=1.45,
+                                    rationale=str(se.get("problem_summary") or se.get("desired_change") or "")[:300],
+                                    now=now,
+                                )
+                            except Exception:
+                                pass
                 except Exception as exc:
                     logger.warning("cycle.self_edits_load_degraded", cycle_id=str(cycle_id), error=str(exc))
 
@@ -967,7 +1007,7 @@ class AutonomousLoop:
                     logger.warning("cycle.v6_brain_sgs_degraded", cycle_id=str(cycle_id), error=str(exc))
             if kv3.v6_priority_arbiter_enabled and self.priority_arbiter is not None:
                 try:
-                    v6_open_ideas = await self.priority_arbiter.list_open_ideas(limit=5)
+                    v6_open_ideas = await self.priority_arbiter.list_open_ideas(limit=8)
                 except Exception as exc:
                     logger.warning("cycle.v6_ideas_load_degraded", cycle_id=str(cycle_id), error=str(exc))
 
@@ -1005,6 +1045,8 @@ class AutonomousLoop:
                 selected_strategic_goal=v6_sel_sg_ctx,
                 active_directives=[v6_directive] if isinstance(v6_directive, dict) else [],
                 active_ideas=v6_open_ideas,
+                idea_first_enforced=bool(kv3.v6_idea_first_enforced),
+                self_evolution_t2_quota_ratio=float(kv3.v6_self_evolution_t2_quota_ratio),
                 budget_remaining=budget.model_dump(mode="json"),
                 active_goals=await self.repo.list_goals(statuses=[GoalStatus.ACTIVE.value], limit=5),
             )
@@ -1339,19 +1381,50 @@ class AutonomousLoop:
                 elif isinstance(goal_proposal.related_key, str) and goal_proposal.related_key.strip().lower().startswith("inv:"):
                     expected_outcome_payload["investigation_thread_key"] = goal_proposal.related_key.strip().lower()
 
-            if (
-                kv3.v6_priority_arbiter_enabled
-                and self.priority_arbiter is not None
-                and getattr(goal_proposal, "adopted_idea_key", None)
-            ):
-                try:
-                    await self.priority_arbiter.consume_idea(
-                        str(goal_proposal.adopted_idea_key),
-                        status="adopted",
-                        now=now,
-                    )
-                except Exception as exc:
-                    logger.warning("cycle.v6_idea_consume_degraded", error=str(exc))
+            emitted_idea_items: list[dict[str, Any]] = []
+            if kv3.v6_priority_arbiter_enabled and self.priority_arbiter is not None:
+                raw_new_ideas = getattr(goal_proposal, "new_ideas", None) or []
+                for cand_idea in list(raw_new_ideas)[:2]:
+                    if not isinstance(cand_idea, dict):
+                        continue
+                    i_text = str(cand_idea.get("text") or "").strip()
+                    if not i_text:
+                        continue
+                    i_cat = str(cand_idea.get("category") or "self_evolution").strip().lower()
+                    i_origin = "self_evolution" if i_cat == "self_evolution" else "self_curiosity"
+                    try:
+                        enq_res = await self.priority_arbiter.enqueue_idea(
+                            i_text,
+                            sender="aoc:brain",
+                            source="brain:generate_goal",
+                            origin=i_origin,
+                            category=i_cat,
+                            rationale=str(cand_idea.get("rationale") or "")[:300],
+                            expected_gain=str(cand_idea.get("expected_gain") or "")[:240],
+                            now=now,
+                        )
+                        emitted_idea_items.append(enq_res)
+                        if self.strategic_goal_manager is not None and hasattr(self.priority_arbiter, "maybe_promote_recurring_idea"):
+                            await self.priority_arbiter.maybe_promote_recurring_idea(
+                                enq_res,
+                                self.strategic_goal_manager,
+                                now=now,
+                            )
+                    except Exception as exc:
+                        logger.warning("cycle.v6_brain_idea_enqueue_degraded", error=str(exc))
+                if emitted_idea_items:
+                    state_changes["v6_ideas_emitted"] = [it.get("idea_key") for it in emitted_idea_items if it.get("idea_key")]
+
+            eff_adopted_idea_key: str | None = (
+                str(goal_proposal.adopted_idea_key).strip()
+                if getattr(goal_proposal, "adopted_idea_key", None)
+                else None
+            )
+            eff_adopted_idea_origin: str | None = None
+            if eff_adopted_idea_key and v6_open_ideas:
+                matched_op = next((x for x in v6_open_ideas if x.get("idea_key") == eff_adopted_idea_key), None)
+                if isinstance(matched_op, dict):
+                    eff_adopted_idea_origin = str(matched_op.get("origin") or "")
 
             if (
                 kv3.v6_strategic_goals_enabled
@@ -1407,6 +1480,42 @@ class AutonomousLoop:
             if eff_sg_key:
                 expected_outcome_payload["strategic_goal_key"] = eff_sg_key
 
+            # V6.1 Idea-First binding for T2 goals without explicit idea/strategic goal
+            if (
+                kv3.v6_priority_arbiter_enabled
+                and kv3.v6_idea_first_enforced
+                and self.priority_arbiter is not None
+                and (eff_priority_tier or "T2") == "T2"
+                and not eff_adopted_idea_key
+                and not eff_sg_key
+                and goal_proposal.should_act
+                and goal_proposal.title.strip()
+            ):
+                if emitted_idea_items and emitted_idea_items[0].get("idea_key"):
+                    eff_adopted_idea_key = str(emitted_idea_items[0]["idea_key"])
+                    eff_adopted_idea_origin = str(emitted_idea_items[0].get("origin") or "self_curiosity")
+                else:
+                    try:
+                        auto_cat = "self_evolution" if decision.selected_drive == "reproduction" else "knowledge_map"
+                        auto_idea = await self.priority_arbiter.enqueue_idea(
+                            goal_proposal.title.strip()[:400],
+                            sender="aoc:brain",
+                            source="idea_first_autofill",
+                            origin="self_evolution" if auto_cat == "self_evolution" else "self_curiosity",
+                            category=auto_cat,
+                            rationale=str(goal_proposal.rationale or goal_proposal.description or "")[:300],
+                            now=now,
+                        )
+                        eff_adopted_idea_key = str(auto_idea["idea_key"])
+                        eff_adopted_idea_origin = str(auto_idea.get("origin") or "self_curiosity")
+                    except Exception as exc:
+                        logger.warning("cycle.v6_idea_first_autofill_degraded", error=str(exc))
+
+            if eff_adopted_idea_key:
+                expected_outcome_payload["adopted_idea_key"] = eff_adopted_idea_key
+                if eff_adopted_idea_origin:
+                    expected_outcome_payload["idea_origin"] = eff_adopted_idea_origin
+
             goal_id = await self.repo.create_goal(
                 self.organism_id,
                 cycle_id,
@@ -1422,6 +1531,17 @@ class AutonomousLoop:
                 strategic_goal_key=eff_sg_key,
                 priority_tier=eff_priority_tier,
             )
+
+            if kv3.v6_priority_arbiter_enabled and self.priority_arbiter is not None and eff_adopted_idea_key:
+                try:
+                    await self.priority_arbiter.consume_idea(
+                        eff_adopted_idea_key,
+                        status="adopted",
+                        linked_goal_id=str(goal_id),
+                        now=now,
+                    )
+                except Exception as exc:
+                    logger.warning("cycle.v6_idea_consume_degraded", error=str(exc))
 
             # ── 8. COGNITIVE PLANNING ───────────────────────────────────────
             await self.repo.update_cycle(cycle_id, phase="COGNITIVE_PLANNING")
@@ -3852,6 +3972,18 @@ class AutonomousLoop:
                     status="active",
                     source="telegram:social",
                 )
+                if self.settings.kernel_v3.v6_priority_arbiter_enabled and self.priority_arbiter is not None:
+                    try:
+                        await self.priority_arbiter.enqueue_idea(
+                            adopted_hint_clean[:400],
+                            sender=target_sender,
+                            source="telegram:social",
+                            origin="human_chat",
+                            category="knowledge_map",
+                            now=now,
+                        )
+                    except Exception as exc:
+                        logger.warning("social.v6_idea_enqueue_degraded", error=str(exc))
                 if (
                     self.exploration_manager is not None
                     and self.settings.kernel_v3.interest_portfolio_enabled

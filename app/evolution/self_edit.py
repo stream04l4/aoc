@@ -236,6 +236,8 @@ class SelfEditManager:
         deploy_verify_required: bool = True,
         deploy_verify_cycles: int = 1,
         deploy_verify_timeout_seconds: int = 360,
+        womb_orchestrator: Any = None,
+        womb_enabled: bool = False,
     ) -> None:
         self.evo_repo = evo_repo
         self.state_repo = state_repo
@@ -260,6 +262,9 @@ class SelfEditManager:
         self.deploy_verify_required = bool(deploy_verify_required)
         self.deploy_verify_cycles = max(0, min(3, int(deploy_verify_cycles)))
         self.deploy_verify_timeout_seconds = max(60, min(600, int(deploy_verify_timeout_seconds)))
+        self.womb_orchestrator = womb_orchestrator
+        self.womb_enabled = bool(womb_enabled)
+        self._womb_bg_task: asyncio.Task[Any] | None = None
 
     def _worktrees_base_dir(self) -> Path:
         base = (self.workspace_root / "self-edit").resolve()
@@ -1132,6 +1137,34 @@ class SelfEditManager:
                 payload=report_payload,
                 cycle_id=cycle_id,
             )
+            if (
+                self.womb_enabled
+                and self.womb_orchestrator is not None
+                and (self._womb_bg_task is None or self._womb_bg_task.done())
+            ):
+                src_idea = None
+                try:
+                    if queue_key and self.state_repo is not None:
+                        idea_rows = await self.state_repo.list_world_items(kind="idea_pool")
+                        hit_idea = next(
+                            (
+                                r
+                                for r in idea_rows
+                                if isinstance(r.get("value"), dict)
+                                and (r["value"].get("linked_proposal_key") == prop["proposal_key"] or title.lower() in str(r["value"].get("text") or "").lower())
+                            ),
+                            None,
+                        )
+                        src_idea = hit_idea["key"] if hit_idea else None
+                except Exception:
+                    src_idea = None
+                self._womb_bg_task = asyncio.create_task(
+                    self.womb_orchestrator.incubate_candidate(
+                        proposal_key=prop["proposal_key"],
+                        git_ref=new_commit,
+                        source_idea_key=src_idea,
+                    )
+                )
             return {
                 "ok": True,
                 "committed": True,

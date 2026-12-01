@@ -99,6 +99,34 @@ describe('V5.0 EvolutionPage UI', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
+      if (url.includes('/v6/womb/overview')) {
+        return new Response(
+          JSON.stringify({
+            read_only: true,
+            enabled: true,
+            parent_baseline: { parent_commit: 'abc12345', fitness_score: { total: 82.0 } },
+            quota: { births_today: 1, max_births_per_day: 2, can_auto_promote: true },
+            latest_birth_inheritance: {
+              last_commit: 'def67890',
+              memories_inherited: 42,
+              compatible_skills: 8,
+              validated_skills_total: 8,
+            },
+            incubations: [
+              {
+                embryo_key: 'womb-gen1-aabbcc11',
+                generation: 1,
+                stage: 'BORN',
+                blank_slate_report: { passed: true },
+                fitness_comparison: { total_delta: 6.5, embryo_total: 88.5, promotion_eligible: true },
+                repair_attempts: 0,
+                rollback_tag: 'womb-rollback-gen0-20261201',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       if (url.includes('/v5/evolution/proposals/prop-gen1-ready/promote')) {
         expect(init?.method).toBe('POST');
         return new Response(
@@ -123,6 +151,9 @@ describe('V5.0 EvolutionPage UI', () => {
     );
 
     expect(await screen.findByText('运行期客观熵增 6 维感知（EntropySensor）')).toBeInTheDocument();
+    expect(screen.getByText('完全空白子宫孵化舱（Blank-Slate Womb Incubator · V6.1）')).toBeInTheDocument();
+    expect(screen.getByText('womb-gen1-aabbcc11')).toBeInTheDocument();
+    expect(screen.getByText(/记忆 42 条 · 兼容技能 8\/8/)).toBeInTheDocument();
     expect(screen.getByText('极小化不可变宪法 vs. 欲望指标演化边界')).toBeInTheDocument();
     expect(screen.getByText('欲望评估指标进化')).toBeInTheDocument();
     expect(screen.getByText('Mediocre gain below +5 threshold')).toBeInTheDocument();

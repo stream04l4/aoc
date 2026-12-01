@@ -9,6 +9,16 @@ from app.verifier.protocol import (
     VerifyCandidateRequest,
     VerifyCandidateResponse,
     VerifierHealthResponse,
+    WombAbortResponse,
+    WombPromoteRequest,
+    WombPromoteResponse,
+    WombRollbackRequest,
+    WombRollbackResponse,
+    WombRunTrialRequest,
+    WombStartRequest,
+    WombStartResponse,
+    WombStatusResponse,
+    WombTrialResponse,
 )
 
 
@@ -81,3 +91,59 @@ class CandidateVerifierClient:
             raise CandidateVerifierUnavailableError(
                 f"Candidate verifier cleanup failed on {self.socket_path}: {exc}"
             ) from exc
+
+    async def womb_start(self, req: WombStartRequest) -> WombStartResponse:
+        eff_timeout = max(self.timeout_seconds, float(req.timeout_seconds) + 60.0)
+        try:
+            async with self._make_client(timeout_seconds=eff_timeout) as client:
+                r = await client.post("/v1/womb/start", json=req.model_dump(mode="json"))
+                r.raise_for_status()
+                return WombStartResponse.model_validate(r.json())
+        except Exception as exc:
+            raise CandidateVerifierUnavailableError(f"Womb start failed on {self.socket_path}: {exc}") from exc
+
+    async def womb_status(self, embryo_key: str) -> WombStatusResponse:
+        try:
+            async with self._make_client(timeout_seconds=15.0) as client:
+                r = await client.get(f"/v1/womb/status/{embryo_key}")
+                r.raise_for_status()
+                return WombStatusResponse.model_validate(r.json())
+        except Exception as exc:
+            raise CandidateVerifierUnavailableError(f"Womb status failed on {self.socket_path}: {exc}") from exc
+
+    async def womb_run_trial(self, embryo_key: str, req: WombRunTrialRequest) -> WombTrialResponse:
+        eff_timeout = max(self.timeout_seconds, float(req.timeout_seconds) + 90.0)
+        try:
+            async with self._make_client(timeout_seconds=eff_timeout) as client:
+                r = await client.post(f"/v1/womb/run-trial/{embryo_key}", json=req.model_dump(mode="json"))
+                r.raise_for_status()
+                return WombTrialResponse.model_validate(r.json())
+        except Exception as exc:
+            raise CandidateVerifierUnavailableError(f"Womb trial failed on {self.socket_path}: {exc}") from exc
+
+    async def womb_promote(self, embryo_key: str, req: WombPromoteRequest) -> WombPromoteResponse:
+        try:
+            async with self._make_client(timeout_seconds=30.0) as client:
+                r = await client.post(f"/v1/womb/promote/{embryo_key}", json=req.model_dump(mode="json"))
+                r.raise_for_status()
+                return WombPromoteResponse.model_validate(r.json())
+        except Exception as exc:
+            raise CandidateVerifierUnavailableError(f"Womb promote failed on {self.socket_path}: {exc}") from exc
+
+    async def womb_rollback(self, req: WombRollbackRequest) -> WombRollbackResponse:
+        try:
+            async with self._make_client(timeout_seconds=120.0) as client:
+                r = await client.post("/v1/womb/rollback", json=req.model_dump(mode="json"))
+                r.raise_for_status()
+                return WombRollbackResponse.model_validate(r.json())
+        except Exception as exc:
+            raise CandidateVerifierUnavailableError(f"Womb rollback failed on {self.socket_path}: {exc}") from exc
+
+    async def womb_abort(self, embryo_key: str) -> WombAbortResponse:
+        try:
+            async with self._make_client(timeout_seconds=60.0) as client:
+                r = await client.post(f"/v1/womb/abort/{embryo_key}")
+                r.raise_for_status()
+                return WombAbortResponse.model_validate(r.json())
+        except Exception as exc:
+            raise CandidateVerifierUnavailableError(f"Womb abort failed on {self.socket_path}: {exc}") from exc

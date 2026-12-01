@@ -267,6 +267,7 @@ class CognitionBrain(BrainInterface):
             or context.selected_strategic_goal
             or context.active_directives
             or context.active_ideas
+            or context.idea_first_enforced
         )
         if v6_active:
             if context.priority_tier:
@@ -278,15 +279,24 @@ class CognitionBrain(BrainInterface):
             if context.active_directives:
                 payload["active_directives"] = context.active_directives[:3]
             if context.active_ideas:
-                payload["active_ideas"] = context.active_ideas[:5]
+                payload["active_ideas"] = context.active_ideas[:6]
+            if context.idea_first_enforced:
+                payload["idea_first_enforced"] = True
+                payload["self_evolution_t2_quota_ratio"] = context.self_evolution_t2_quota_ratio
             system_prompt += (
-                "\n\n[V6 PRIORITY & STRATEGIC GOAL HIERARCHY]\n"
+                "\n\n[V6.1 PRIORITY, UNIFIED IDEA FUNNEL & STRATEGIC GOAL HIERARCHY]\n"
                 "- If priority_tier == 'T1' and active_directives is non-empty, generate an actionable goal "
                 "fulfilling active_directives[0] immediately and set priority_tier='T1'.\n"
+                "- IDEA-FIRST FUNNEL: Focus primarily on AOC self-evolution, engineering robustness, and skill reuse. "
+                "If active_ideas contains strong candidates (especially origin='self_evolution' or category='self_evolution'), "
+                "adopt the best one via adopted_idea_key.\n"
+                "- Emit 1-2 concise items in new_ideas ([{text, category, rationale, expected_gain}], category in "
+                "{self_evolution, capability_leverage, resource_margin, resilience, knowledge_map}) whenever you notice "
+                "evolution bottlenecks, skill gaps, or concrete improvement ideas; if idea_first_enforced is true and you are "
+                "not adopting an existing idea_key or strategic_goal_key, provide the originating idea in new_ideas[0].\n"
                 "- If selected_strategic_goal is provided, generate ONE concrete executable tactical goal "
                 "advancing its next_milestone and set strategic_goal_key=selected_strategic_goal.goal_key, "
                 "goal_level='L3'.\n"
-                "- If adopting an idea from active_ideas, set adopted_idea_key to that idea_key.\n"
                 "- Optionally set strategic_goal_proposal ({title, category, parent_drive, description, milestones}) "
                 "with category in {resource_margin, capability_leverage, verifiable_reputation, knowledge_map, resilience} "
                 "ONLY if a clear recurring gap justifies a multi-day derived goal.\n"

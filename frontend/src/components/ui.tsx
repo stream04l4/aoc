@@ -185,6 +185,19 @@ const BADGE_STYLES: Record<string, string> = {
   T1: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
   T2: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30',
   SLEEP: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
+  // V6.1 Womb Incubator & Idea Lifecycle
+  FERTILIZED: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30',
+  EVALUATING: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30',
+  REPAIRING: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+  BIRTHING: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
+  WATCHDOG: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
+  BORN: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+  ABORTED: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
+  adopted: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30',
+  incubating: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
+  promoted_sg: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+  born: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+  self_evolution: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
 };
 
 export function StatusBadge({

@@ -792,17 +792,18 @@ async def _dispatch_v6_command(
     priority_arbiter: Any = None,
     strategic_goal_manager: Any = None,
     sleep_engine: Any = None,
+    womb_orchestrator: Any = None,
     lifecycle: Any = None,
     notifier: Any = None,
     repo: Any = None,
 ) -> dict[str, Any] | None:
-    """Handle V6 Telegram commands (/halt, /resume, /do, /idea, /goals, /sleep)."""
+    """Handle V6/V6.1 Telegram commands (/halt, /resume, /do, /idea, /goals, /sleep, /womb)."""
     parts = cmd_text.strip().split()
     if not parts:
         return None
     cmd = parts[0].split("@", 1)[0].lower()
     arg = " ".join(parts[1:]).strip()
-    if cmd not in {"/halt", "/resume", "/do", "/idea", "/goals", "/sleep"}:
+    if cmd not in {"/halt", "/resume", "/do", "/idea", "/goals", "/sleep", "/womb"}:
         return None
 
     async def _reply(msg: str, reply_markup: dict[str, Any] | None = None) -> None:
@@ -940,6 +941,50 @@ async def _dispatch_v6_command(
         await _reply("\n".join(lines))
         return {"ok": True, "kind": "v6_goals", "count": len(active_goals), "goals": active_goals}
 
+    if cmd == "/womb":
+        eff_repo = repo or getattr(womb_orchestrator, "repo", None)
+        if eff_repo is None:
+            await _reply("⚠️ 子宫孵化仓库尚未初始化。")
+            return {"ok": False, "kind": "v61_womb", "error": "repo_unavailable"}
+        rows = await eff_repo.list_womb_incubations(limit=5)
+        quota = await womb_orchestrator.get_quota_and_cooldown() if womb_orchestrator is not None else {}
+        base = await womb_orchestrator.get_cached_parent_baseline() if womb_orchestrator is not None else None
+        inh_rows = await eff_repo.list_world_items(kind="birth_inheritance_state")
+        inh = next(
+            (dict(r.get("value") or {}) for r in inh_rows if r.get("key") == "primary" and isinstance(r.get("value"), dict)),
+            None,
+        )
+        lines = ["🧬 [AOC 完全空白子宫孵化舱 · V6.1]"]
+        if quota:
+            lines.append(
+                f"今日分娩配额：{quota.get('births_today', 0)}/{quota.get('max_births_per_day', 2)} | "
+                f"冷却：{'启用中' if quota.get('rollback_cooldown_active') or quota.get('spacing_cooldown_active') else '就绪'}"
+            )
+        if base and isinstance(base.get("fitness_score"), dict):
+            fs = base["fitness_score"]
+            lines.append(
+                f"母体空白基线 ({str(base.get('parent_commit') or '')[:8]})：总分 {fs.get('total', '—')} "
+                f"(稳{fs.get('stability')} · 能{fs.get('capability')} · 效{fs.get('efficiency')} · 安{fs.get('safety')})"
+            )
+        if not rows:
+            lines.append("尚无胚胎孵化记录。")
+        else:
+            for r in rows[:4]:
+                fc = r.get("fitness_comparison") if isinstance(r.get("fitness_comparison"), dict) else {}
+                delta = fc.get("total_delta")
+                d_txt = f" | Δ={delta:+}" if delta is not None else ""
+                lines.append(
+                    f"- [{r.get('stage')}] {r.get('embryo_key')} (Gen {r.get('generation')}{d_txt})"
+                )
+        if inh:
+            lines.append(
+                f"\n🌱 最新出生传承 ({str(inh.get('last_commit') or '')[:8]})："
+                f"继承记忆 {inh.get('memories_inherited', 0)} 条 | "
+                f"兼容技能 {inh.get('compatible_skills', 0)}/{inh.get('validated_skills_total', 0)}"
+            )
+        await _reply("\n".join(lines))
+        return {"ok": True, "kind": "v61_womb", "count": len(rows)}
+
     # cmd == "/sleep"
     eff_repo = repo or getattr(sleep_engine, "repo", None)
     if arg.lower() in {"run", "trigger", "now"}:
@@ -991,6 +1036,7 @@ class TelegramWebhookHandler:
         priority_arbiter: Any = None,
         strategic_goal_manager: Any = None,
         sleep_engine: Any = None,
+        womb_orchestrator: Any = None,
     ) -> None:
         self.settings = settings
         self.approval_service = approval_service
@@ -1005,6 +1051,7 @@ class TelegramWebhookHandler:
         self.priority_arbiter = priority_arbiter
         self.strategic_goal_manager = strategic_goal_manager
         self.sleep_engine = sleep_engine
+        self.womb_orchestrator = womb_orchestrator
 
     async def handle_update(
         self,
@@ -1115,6 +1162,7 @@ class TelegramWebhookHandler:
                     priority_arbiter=self.priority_arbiter,
                     strategic_goal_manager=self.strategic_goal_manager,
                     sleep_engine=self.sleep_engine,
+                    womb_orchestrator=self.womb_orchestrator,
                     lifecycle=self.lifecycle,
                     notifier=self.notifier,
                     repo=self.repo,
@@ -1289,6 +1337,7 @@ class TelegramPoller:
         priority_arbiter: Any = None,
         strategic_goal_manager: Any = None,
         sleep_engine: Any = None,
+        womb_orchestrator: Any = None,
     ) -> None:
         self.settings = settings
         self.notifier = notifier
@@ -1304,6 +1353,7 @@ class TelegramPoller:
         self.priority_arbiter = priority_arbiter or getattr(webhook_handler, "priority_arbiter", None)
         self.strategic_goal_manager = strategic_goal_manager or getattr(webhook_handler, "strategic_goal_manager", None)
         self.sleep_engine = sleep_engine or getattr(webhook_handler, "sleep_engine", None)
+        self.womb_orchestrator = womb_orchestrator or getattr(webhook_handler, "womb_orchestrator", None)
         self._task: asyncio.Task[None] | None = None
         self._stopping = False
 
@@ -1494,6 +1544,7 @@ class TelegramPoller:
             priority_arbiter=self.priority_arbiter,
             strategic_goal_manager=self.strategic_goal_manager,
             sleep_engine=self.sleep_engine,
+            womb_orchestrator=self.womb_orchestrator,
             lifecycle=self.lifecycle,
             notifier=self.notifier,
             repo=self.repo,

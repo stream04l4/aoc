@@ -45,7 +45,7 @@ def test_v6_m5_alembic_0012_upgrade_and_downgrade_roundtrip(tmp_path: Path, monk
         cfg.set_main_option("script_location", str(PROJECT_ROOT / "migrations"))
         cfg.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{db_file}")
 
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0012_v6_strategic_goals_sleep")
         eng = create_engine(f"sqlite:///{db_file}")
         with eng.connect() as conn:
             ver = conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
@@ -63,7 +63,7 @@ def test_v6_m5_alembic_0012_upgrade_and_downgrade_roundtrip(tmp_path: Path, monk
         assert "strategic_goal_key" not in ag_cols_down
         assert "priority_tier" not in ag_cols_down
 
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0012_v6_strategic_goals_sleep")
         insp_up = inspect(eng)
         assert {"strategic_goals", "sleep_consolidation_runs"} <= set(insp_up.get_table_names())
         eng.dispose()

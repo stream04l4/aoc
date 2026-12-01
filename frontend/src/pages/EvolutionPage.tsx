@@ -2,9 +2,12 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Check,
+  Dna,
   Flame,
   GitBranch,
   Lock,
+  OctagonAlert,
+  Play,
   Rocket,
   RotateCcw,
   ShieldCheck,
@@ -46,15 +49,21 @@ export function EvolutionPage({
   principal: PrincipalInfo;
 }) {
   const [data, setData] = useState<any>(null);
+  const [womb, setWomb] = useState<any>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [confirmRollback, setConfirmRollback] = useState(false);
+  const [confirmWombRollback, setConfirmWombRollback] = useState(false);
 
   const load = useCallback(() => {
-    apiRequest('/v2/control-center/evolution')
-      .then((res) => {
+    Promise.all([
+      apiRequest('/v2/control-center/evolution'),
+      apiRequest('/v6/womb/overview').catch(() => null),
+    ])
+      .then(([res, wombRes]) => {
         setData(res);
+        setWomb(wombRes && Array.isArray(wombRes.incubations) ? wombRes : null);
         setErr(null);
       })
       .catch((e) => setErr(e?.detail || e?.message || '加载演化谱系数据失败'));
@@ -107,6 +116,58 @@ export function EvolutionPage({
     }
   };
 
+  const handleWombTrigger = async () => {
+    setBusyKey('womb_trigger');
+    setActionMsg(null);
+    try {
+      const res = await apiRequest('/v6/womb/trigger', {
+        method: 'POST',
+        body: { git_ref: 'evo/auto', run_cycles: 2 },
+      });
+      setActionMsg(
+        `子宫孵化执行结果：${res.embryo_key || ''} · 阶段 ${res.stage || 'DONE'}` +
+          (res.error ? `（${res.error}）` : '')
+      );
+      load();
+    } catch (e: any) {
+      setActionMsg(`触发子宫孵化失败：${e?.detail || e?.message}`);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleWombAbort = async (embryoKey: string) => {
+    setBusyKey('womb_abort');
+    setActionMsg(null);
+    try {
+      await apiRequest(`/v6/womb/abort/${embryoKey}`, { method: 'POST' });
+      setActionMsg(`已中止子宫孵化 ${embryoKey} 并完成零残留清理`);
+      load();
+    } catch (e: any) {
+      setActionMsg(`中止孵化失败：${e?.detail || e?.message}`);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleWombRollback = async () => {
+    setBusyKey('womb_rollback');
+    setActionMsg(null);
+    try {
+      const res = await apiRequest('/v6/womb/rollback', {
+        method: 'POST',
+        body: { reason: `Control Center womb rollback by ${principal.name}` },
+      });
+      setActionMsg(`已回滚至子宫锚点标签 ${res.rollback_tag || ''}（健康探活：${res.health_ok ? '正常' : '恢复中'}）`);
+      setConfirmWombRollback(false);
+      load();
+    } catch (e: any) {
+      setActionMsg(`子宫锚点回滚失败：${e?.detail || e?.message}`);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   if (!data && !err) return <LoadingPanel />;
   if (err && !data) return <ErrorBanner error={err} onRetry={load} />;
 
@@ -120,9 +181,183 @@ export function EvolutionPage({
 
   const driveEvolvable: string[] = constitution.drive_evolvable_files || [];
   const constCount = constitution.constitutional_file_count ?? Object.keys(constitution.constitutional_files || {}).length;
+  const wombActive = womb?.active_incubation || null;
+  const wombBaseline = womb?.parent_baseline || null;
+  const wombQuota = womb?.quota || {};
+  const wombInheritance = womb?.latest_birth_inheritance || null;
+  const wombList: any[] = womb?.incubations || [];
+  const latestComparison =
+    wombActive?.fitness_comparison ||
+    (wombList[0]?.fitness_comparison && Object.keys(wombList[0].fitness_comparison).length > 0
+      ? wombList[0].fitness_comparison
+      : null);
 
   return (
     <div className="space-y-5">
+      {/* V6.1 Blank-Slate Womb Incubator Panel */}
+      <Card className="border-violet-500/25 bg-gradient-to-br from-violet-500/[0.06] via-white to-cyan-500/[0.04] dark:from-violet-500/10 dark:via-slate-900/80 dark:to-cyan-500/10">
+        <CardHeader
+          title="完全空白子宫孵化舱（Blank-Slate Womb Incubator · V6.1）"
+          subtitle="底层基因必须从零记忆、零预置技能中胜过同条件空白母体基线后自动分娩；出生后自动学习并复用母体记忆与能力"
+          icon={<Dna className="h-4 w-4" />}
+          action={
+            canControl ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="xs"
+                  variant="primary"
+                  disabled={busyKey === 'womb_trigger' || Boolean(wombActive)}
+                  onClick={handleWombTrigger}
+                >
+                  <Play className="h-3 w-3" /> {busyKey === 'womb_trigger' ? '孵化中…' : '触发子宫孵化 (evo/auto)'}
+                </Button>
+                {wombActive && (
+                  <Button
+                    size="xs"
+                    variant="danger"
+                    disabled={busyKey === 'womb_abort'}
+                    onClick={() => handleWombAbort(wombActive.embryo_key)}
+                  >
+                    <OctagonAlert className="h-3 w-3" /> 中止当前孵化
+                  </Button>
+                )}
+                {!confirmWombRollback ? (
+                  <Button size="xs" variant="secondary" onClick={() => setConfirmWombRollback(true)}>
+                    <RotateCcw className="h-3 w-3" /> 回滚至子宫锚点标签
+                  </Button>
+                ) : (
+                  <>
+                    <Button size="xs" variant="danger" disabled={busyKey === 'womb_rollback'} onClick={handleWombRollback}>
+                      确认回滚子宫锚点
+                    </Button>
+                    <Button size="xs" variant="ghost" onClick={() => setConfirmWombRollback(false)}>
+                      取消
+                    </Button>
+                  </>
+                )}
+              </div>
+            ) : undefined
+          }
+        />
+        <div className="p-4 space-y-4">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="rounded-lg border border-slate-200/80 bg-white/80 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="flex items-center justify-between text-[11px] text-slate-500">
+                <span>孵化舱实时状态（单胎隔离）</span>
+                <StatusBadge value={wombActive?.stage || (womb?.enabled ? 'ACTIVE' : 'IDLE')} />
+              </div>
+              <div className="mt-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {wombActive ? `${wombActive.embryo_key} (Gen ${wombActive.generation})` : '当前空闲（等待进化分支触发）'}
+              </div>
+              <div className="mt-1 text-[11px] font-mono text-slate-500">
+                今日自动分娩：{wombQuota.births_today ?? 0}/{wombQuota.max_births_per_day ?? 2} · 冷却：
+                {wombQuota.rollback_cooldown_active || wombQuota.spacing_cooldown_active ? '冷却中' : '就绪'}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200/80 bg-white/80 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="flex items-center justify-between text-[11px] text-slate-500">
+                <span>母体空白基线 vs 胚胎胎检</span>
+                {latestComparison?.promotion_eligible ? (
+                  <StatusBadge value="BORN" label="达标可分娩" />
+                ) : (
+                  <StatusBadge value="IDLE" label="待评估" />
+                )}
+              </div>
+              <div className="mt-1.5 flex items-baseline gap-2">
+                <span className="text-lg font-semibold tabular-nums text-cyan-600 dark:text-cyan-400">
+                  {wombBaseline?.fitness_score?.total ?? '—'}
+                </span>
+                <span className="text-xs text-slate-400">vs</span>
+                <span className="text-lg font-semibold tabular-nums text-violet-600 dark:text-violet-400">
+                  {latestComparison?.embryo_total ?? '—'}
+                </span>
+                {latestComparison?.total_delta != null && (
+                  <span
+                    className={`text-xs font-mono ${
+                      Number(latestComparison.total_delta) >= 3
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    (Δ{Number(latestComparison.total_delta) >= 0 ? '+' : ''}
+                    {latestComparison.total_delta})
+                  </span>
+                )}
+              </div>
+              <div className="mt-1 text-[11px] text-slate-500 truncate">
+                {wombBaseline?.parent_commit ? `基线提交 ${String(wombBaseline.parent_commit).slice(0, 8)}` : '首次孵化将自动建立空白基线'}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200/80 bg-white/80 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="flex items-center justify-between text-[11px] text-slate-500">
+                <span>出生后母体文化传承</span>
+                <StatusBadge value={wombInheritance ? 'ok' : 'IDLE'} label={wombInheritance ? '已继承' : '待分娩'} />
+              </div>
+              <div className="mt-1.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {wombInheritance
+                  ? `记忆 ${wombInheritance.memories_inherited ?? 0} 条 · 兼容技能 ${wombInheritance.compatible_skills ?? 0}/${
+                      wombInheritance.validated_skills_total ?? 0
+                    }`
+                  : '新版本上线后自动继承全量记忆与技能'}
+              </div>
+              <div className="mt-1 text-[11px] font-mono text-slate-500 truncate">
+                {wombInheritance?.last_commit ? `生效提交：${String(wombInheritance.last_commit).slice(0, 10)}` : '当前母体资产完整保留'}
+              </div>
+            </div>
+          </div>
+
+          {wombList.length > 0 && (
+            <div className="overflow-x-auto rounded-lg border border-slate-200/70 dark:border-slate-800">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200/70 bg-slate-50/70 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-950/50">
+                  <tr>
+                    <th className="px-3 py-2">胚胎编号</th>
+                    <th className="px-3 py-2">世代 / 源想法</th>
+                    <th className="px-3 py-2">阶段</th>
+                    <th className="px-3 py-2">空白校验</th>
+                    <th className="px-3 py-2">对比增益 (Δ)</th>
+                    <th className="px-3 py-2">自修</th>
+                    <th className="px-3 py-2">回滚锚点 / 说明</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/70">
+                  {wombList.slice(0, 8).map((w: any) => {
+                    const cmp = w.fitness_comparison || {};
+                    const bsOk = w.blank_slate_report?.passed;
+                    return (
+                      <tr key={w.embryo_key}>
+                        <td className="px-3 py-2 font-mono">{w.embryo_key}</td>
+                        <td className="px-3 py-2">
+                          <div>Gen {w.generation}</div>
+                          {w.source_idea_key && (
+                            <div className="text-[10px] font-mono text-cyan-600 dark:text-cyan-400">{w.source_idea_key}</div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2">
+                          <StatusBadge value={w.stage} />
+                        </td>
+                        <td className="px-3 py-2 font-mono">
+                          {bsOk === true ? '✅ 零继承' : bsOk === false ? '❌ 未通过' : '—'}
+                        </td>
+                        <td className="px-3 py-2 font-mono">
+                          {cmp.total_delta != null ? `${Number(cmp.total_delta) >= 0 ? '+' : ''}${cmp.total_delta}` : '—'}
+                        </td>
+                        <td className="px-3 py-2 font-mono">{w.repair_attempts ?? 0}</td>
+                        <td className="px-3 py-2 max-w-[260px] truncate text-[11px] text-slate-500">
+                          {w.rollback_tag || w.failure_reason || '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </Card>
+
       {/* KPI Strip */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <StatCard
