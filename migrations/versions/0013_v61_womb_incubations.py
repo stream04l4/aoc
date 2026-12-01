@@ -28,11 +28,19 @@ def _ts_type():
     return sa.DateTime(timezone=True)
 
 
+def _current_schema(bind) -> str | None:
+    if bind.dialect.name != "postgresql":
+        return None
+    val = bind.execute(sa.text("SELECT current_schema()")).scalar()
+    return str(val) if val else None
+
+
 def upgrade() -> None:
     bind = op.get_bind()
     insp = sa.inspect(bind)
+    cur_schema = _current_schema(bind)
 
-    if not insp.has_table("womb_incubations"):
+    if not insp.has_table("womb_incubations", schema=cur_schema):
         op.create_table(
             "womb_incubations",
             sa.Column("id", sa.Uuid(), primary_key=True, nullable=False),
@@ -70,8 +78,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     bind = op.get_bind()
     insp = sa.inspect(bind)
+    cur_schema = _current_schema(bind)
 
-    if insp.has_table("womb_incubations"):
+    if insp.has_table("womb_incubations", schema=cur_schema):
         op.drop_index("ix_womb_incubations_started", table_name="womb_incubations")
         op.drop_index("ix_womb_incubations_stage", table_name="womb_incubations")
         op.drop_table("womb_incubations")

@@ -15,7 +15,7 @@ from sqlalchemy import create_engine, inspect
 from app.core.config import get_settings
 from app.evolution.constitution_guard import CONSTITUTIONAL_FILES
 from app.evolution.womb_evaluator import is_womb_hard_locked, verify_extended_blank_slate
-from app.storage.database import Database
+from app.storage.database import Database, validate_db_schema_name
 from app.storage.models import Base
 from app.storage.repository import StateRepository
 from app.verifier.protocol import WombStartRequest
@@ -64,6 +64,13 @@ def test_v61_m2_alembic_0013_upgrade_and_downgrade_roundtrip(tmp_path: Path, mon
         eng.dispose()
     finally:
         get_settings.cache_clear()
+
+
+def test_v61_m2_womb_schema_name_validation():
+    assert validate_db_schema_name("aoc_womb_12345678") == "aoc_womb_12345678"
+    for bad in ("aoc_womb_UPPER", "aoc_womb_; DROP SCHEMA public--", "aoc_womb_x"):
+        with pytest.raises(ValueError):
+            validate_db_schema_name(bad)
 
 
 def test_v61_m2_hard_lock_blocks_constitution_verifier_and_womb():

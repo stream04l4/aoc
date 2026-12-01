@@ -1555,7 +1555,17 @@ class CandidateVerifierManager:
                             last_detail = str(exc)[:180]
                         await self._sleep_fn(1.5)
                 if not startup_ok:
-                    raise RuntimeError(f"Womb /health probe failed: {last_detail}")
+                    logs_hint = ""
+                    try:
+                        rc_lg, out_lg, err_lg = await self._maybe_await(
+                            self._docker_fn(["logs", "--tail", "25", container_name])
+                        )
+                        combined = ((out_lg or "") + "\n" + (err_lg or "")).strip()
+                        if rc_lg == 0 and combined:
+                            logs_hint = f" | logs_tail={combined[-400:]}"
+                    except Exception:
+                        logs_hint = ""
+                    raise RuntimeError(f"Womb /health probe failed: {last_detail}{logs_hint}")
 
                 if self._blank_slate_verify_fn is not None:
                     bs_rep = await self._maybe_await(

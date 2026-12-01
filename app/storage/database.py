@@ -9,7 +9,7 @@ from typing import Any, AsyncIterator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
-_VALID_SCHEMA_RE = re.compile(r"^(?:public|aoc_inst_[a-z0-9_]{4,32})$")
+_VALID_SCHEMA_RE = re.compile(r"^(?:public|(?:aoc_inst|aoc_womb)_[a-z0-9_]{4,32})$")
 
 
 def validate_db_schema_name(schema_name: str | None) -> str:
@@ -17,7 +17,7 @@ def validate_db_schema_name(schema_name: str | None) -> str:
     name = (schema_name or "public").strip()
     if not _VALID_SCHEMA_RE.fullmatch(name):
         raise ValueError(
-            f"Invalid database schema_name '{name}': must be 'public' or match 'aoc_inst_[a-z0-9_]{{4,32}}'"
+            f"Invalid database schema_name '{name}': must be 'public' or match '(aoc_inst|aoc_womb)_[a-z0-9_]{{4,32}}'"
         )
     return name
 

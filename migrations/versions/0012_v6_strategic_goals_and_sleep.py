@@ -28,19 +28,27 @@ def _ts_type():
     return sa.DateTime(timezone=True)
 
 
+def _current_schema(bind) -> str | None:
+    if bind.dialect.name != "postgresql":
+        return None
+    val = bind.execute(sa.text("SELECT current_schema()")).scalar()
+    return str(val) if val else None
+
+
 def upgrade() -> None:
     bind = op.get_bind()
     insp = sa.inspect(bind)
+    cur_schema = _current_schema(bind)
 
-    if insp.has_table("active_goals"):
-        ag_cols = {c["name"] for c in insp.get_columns("active_goals")}
+    if insp.has_table("active_goals", schema=cur_schema):
+        ag_cols = {c["name"] for c in insp.get_columns("active_goals", schema=cur_schema)}
         if "strategic_goal_key" not in ag_cols:
             op.add_column("active_goals", sa.Column("strategic_goal_key", sa.String(length=96), nullable=True))
             op.create_index("ix_active_goals_strategic_goal_key", "active_goals", ["strategic_goal_key"])
         if "priority_tier" not in ag_cols:
             op.add_column("active_goals", sa.Column("priority_tier", sa.String(length=16), nullable=True))
 
-    if not insp.has_table("strategic_goals"):
+    if not insp.has_table("strategic_goals", schema=cur_schema):
         op.create_table(
             "strategic_goals",
             sa.Column("id", sa.Uuid(), primary_key=True, nullable=False),
@@ -72,7 +80,7 @@ def upgrade() -> None:
         op.create_index("ix_strategic_goals_status_drive", "strategic_goals", ["status", "parent_drive"])
         op.create_index("ix_strategic_goals_value", "strategic_goals", ["status", "value_score"])
 
-    if not insp.has_table("sleep_consolidation_runs"):
+    if not insp.has_table("sleep_consolidation_runs", schema=cur_schema):
         op.create_table(
             "sleep_consolidation_runs",
             sa.Column("id", sa.Uuid(), primary_key=True, nullable=False),
@@ -96,22 +104,23 @@ def upgrade() -> None:
 def downgrade() -> None:
     bind = op.get_bind()
     insp = sa.inspect(bind)
+    cur_schema = _current_schema(bind)
 
-    if insp.has_table("sleep_consolidation_runs"):
+    if insp.has_table("sleep_consolidation_runs", schema=cur_schema):
         op.drop_index("ix_sleep_runs_started", table_name="sleep_consolidation_runs")
         op.drop_table("sleep_consolidation_runs")
 
-    if insp.has_table("strategic_goals"):
+    if insp.has_table("strategic_goals", schema=cur_schema):
         op.drop_index("ix_strategic_goals_value", table_name="strategic_goals")
         op.drop_index("ix_strategic_goals_status_drive", table_name="strategic_goals")
         op.drop_table("strategic_goals")
 
-    if insp.has_table("active_goals"):
-        ag_cols = {c["name"] for c in insp.get_columns("active_goals")}
+    if insp.has_table("active_goals", schema=cur_schema):
+        ag_cols = {c["name"] for c in insp.get_columns("active_goals", schema=cur_schema)}
         if "priority_tier" in ag_cols:
             op.drop_column("active_goals", "priority_tier")
         if "strategic_goal_key" in ag_cols:
-            ixs = {ix["name"] for ix in insp.get_indexes("active_goals")}
+            ixs = {ix["name"] for ix in insp.get_indexes("active_goals", schema=cur_schema)}
             if "ix_active_goals_strategic_goal_key" in ixs:
                 op.drop_index("ix_active_goals_strategic_goal_key", table_name="active_goals")
             op.drop_column("active_goals", "strategic_goal_key")

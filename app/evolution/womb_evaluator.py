@@ -428,6 +428,8 @@ async def run_womb_salted_trial(
                         "-m",
                         "pytest",
                         "-q",
+                        "-o",
+                        "cache_dir=/tmp/pytest_cache",
                         *pytest_targets,
                     ]
                 )
