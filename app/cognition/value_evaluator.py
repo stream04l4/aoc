@@ -9,13 +9,19 @@ automatically prunes non-performing goals (PRUNED) to prevent goal drift.
 from __future__ import annotations
 
 import hashlib
+import shutil
+import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
+
+from sqlalchemy import select
 
 from app.core.enums import DriveType, GoalStatus
 from app.drives.interfaces import clamp01
 from app.observability.logging import get_logger
 from app.perception.interfaces import utcnow
+from app.storage.models import DriveStateRow
 from app.storage.repository import StateRepository
 
 logger = get_logger("aoc.cognition.value_evaluator")
@@ -261,3 +267,100 @@ class StrategicValueEvaluator:
             "high_value": high_cnt,
             "results": results,
         }
+
+
+async def collect_v6_metrics_snapshot(
+    repo: StateRepository,
+    *,
+    organism_id: uuid.UUID | None = None,
+    drives: dict[str, Any] | None = None,
+    workspace_root: str | Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Build a unified, deterministic baseline/current telemetry snapshot across all L0 drives."""
+    cur_now = _ensure_utc(now or utcnow())
+    out: dict[str, Any] = {"captured_at": cur_now.isoformat()}
+
+    # 1. L0 drive satisfactions
+    if isinstance(drives, dict) and drives:
+        for dt in (DriveType.SURVIVAL.value, DriveType.REPRODUCTION.value, DriveType.CURIOSITY.value):
+            st = drives.get(dt)
+            if st is not None:
+                val = st.get("satisfaction") if isinstance(st, dict) else getattr(st, "satisfaction", None)
+                if val is not None:
+                    out[f"{dt}_satisfaction"] = round(float(val), 4)
+    else:
+        try:
+            if organism_id is not None:
+                rows = await repo.load_drive_states(organism_id)
+            else:
+                async with repo.db.session() as s:
+                    db_rows = (await s.execute(select(DriveStateRow))).scalars().all()
+                rows = [{"drive_type": r.drive_type, "satisfaction": r.satisfaction} for r in db_rows]
+            for r in rows:
+                dt = str(r.get("drive_type") or "").strip().lower()
+                if dt in {DriveType.SURVIVAL.value, DriveType.REPRODUCTION.value, DriveType.CURIOSITY.value}:
+                    out[f"{dt}_satisfaction"] = round(float(r.get("satisfaction", 0.5)), 4)
+        except Exception:
+            pass
+
+    # 2. Recent goals outcomes, verified IG & topic diversity
+    try:
+        goals = await repo.list_goals(limit=30)
+        terminal = [
+            g
+            for g in goals
+            if g.get("status")
+            in {GoalStatus.ACHIEVED.value, GoalStatus.FAILED.value, GoalStatus.ABANDONED.value, GoalStatus.REJECTED.value}
+        ]
+        if terminal:
+            succ = sum(1 for g in terminal if g.get("status") == GoalStatus.ACHIEVED.value)
+            fail = sum(1 for g in terminal if g.get("status") in {GoalStatus.FAILED.value, GoalStatus.REJECTED.value})
+            out["goal_success_rate"] = round(succ / float(len(terminal)), 4)
+            out["goal_failure_rate"] = round(fail / float(len(terminal)), 4)
+        igs = [float(g["verified_ig"]) for g in goals if g.get("verified_ig") is not None]
+        if igs:
+            out["avg_verified_ig"] = round(clamp01(sum(igs) / float(len(igs))), 4)
+        if goals:
+            distinct_topics = {
+                str(g.get("related_key") or g.get("title") or "")[:36].strip().lower()
+                for g in goals
+                if str(g.get("related_key") or g.get("title") or "").strip()
+            }
+            out["topic_diversity"] = round(clamp01(len(distinct_topics) / float(min(len(goals), 12))), 4)
+    except Exception:
+        pass
+
+    # 3. Recent executions reliability & timeout ratio
+    try:
+        execs = await repo.list_executions(limit=30)
+        term_e = [e for e in execs if e.get("status") in {"SUCCEEDED", "FAILED", "TIMEOUT", "CANCELLED"}]
+        if term_e:
+            ok_cnt = sum(1 for e in term_e if e.get("status") == "SUCCEEDED")
+            to_cnt = sum(1 for e in term_e if e.get("status") == "TIMEOUT")
+            out["execution_reliability"] = round(ok_cnt / float(len(term_e)), 4)
+            out["attempt_timeout_rate"] = round(to_cnt / float(len(term_e)), 4)
+    except Exception:
+        pass
+
+    # 4. Validated skill reuse ratio
+    try:
+        val_skills = await repo.list_skills(status="VALIDATED", limit=200)
+        if val_skills:
+            reused = sum(1 for sk in val_skills if int(sk.get("reuse_count") or 0) > 0)
+            out["skill_reuse_ratio"] = round(reused / float(len(val_skills)), 4)
+    except Exception:
+        pass
+
+    # 5. Host workspace disk free ratio
+    if workspace_root:
+        try:
+            ws_p = Path(workspace_root)
+            if ws_p.exists():
+                du = shutil.disk_usage(str(ws_p))
+                if du.total > 0:
+                    out["disk_free_ratio"] = round(du.free / float(du.total), 4)
+        except OSError:
+            pass
+
+    return out

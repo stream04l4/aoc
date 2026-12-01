@@ -270,6 +270,16 @@ def format_notification_message(payload: dict[str, Any]) -> tuple[str, dict[str,
             f"原因：{payload.get('reason', '管理员触发')}\n"
             f"快照标签：{payload.get('rollback_tag') or '无'}"
         ), None
+    if kind == "v6_directive_completed":
+        ok_flag = bool(payload.get("succeeded", True))
+        icon = "✅" if ok_flag else "⚠️"
+        status_label = "已完成" if ok_flag else "执行失败"
+        return (
+            f"{icon} [T1 人工指令交付回执 · {status_label}]\n"
+            f"编号：{payload.get('directive_key', '')}\n"
+            f"指令：{str(payload.get('text') or '')[:180]}\n"
+            f"执行结果：{str(payload.get('summary') or '已处理完成')[:350]}"
+        ), None
     if kind == "self_edit_report":
         pkey = str(payload.get("proposal_key") or "").strip()
         restart_req = bool(payload.get("restart_required", False))
@@ -719,6 +729,61 @@ def _format_self_edit_status_text(state: dict[str, Any], queue_items: list[dict[
     return "\n".join(lines)
 
 
+async def _execute_v6_sleep_and_format(
+    *,
+    sleep_engine: Any,
+    repo: Any = None,
+    trigger_reason: str = "telegram_manual",
+) -> tuple[dict[str, Any], str]:
+    cur_metrics: dict[str, Any] = {}
+    if repo is not None:
+        try:
+            from app.cognition.value_evaluator import collect_v6_metrics_snapshot
+
+            cur_metrics = await collect_v6_metrics_snapshot(repo)
+        except Exception:
+            cur_metrics = {}
+    res = await sleep_engine.run_sleep_cycle(
+        trigger_reason=trigger_reason,
+        current_metrics=cur_metrics,
+    )
+    summary = res.get("summary") if isinstance(res.get("summary"), dict) else {}
+    txt = (
+        f"🌙 [睡眠熵减整理完成: {res.get('status')}]\n"
+        f"编号：{res.get('run_key')} | 触发：{res.get('trigger_reason')}\n"
+        f"记忆压缩：{res.get('memories_compacted', 0)} | 技能整理：{res.get('skills_tidied', 0)} | "
+        f"废弃规则：{summary.get('rules_cleaned', 0)}\n"
+        f"目标核算：{res.get('goals_evaluated', 0)} (淘汰 {res.get('goals_pruned', 0)}) | "
+        f"想法归档：{summary.get('ideas_tidied', 0)} | 释放：{res.get('bytes_reclaimed', 0)}B | "
+        f"耗时：{res.get('duration_seconds', 0)}s"
+    )
+    return res, txt
+
+
+async def _handle_v6_sleep_callback(
+    *,
+    sleep_engine: Any,
+    repo: Any,
+    notifier: Any,
+    chat_id: str,
+    callback_id: str,
+) -> dict[str, Any]:
+    if sleep_engine is None:
+        if notifier is not None and callback_id:
+            await notifier.answer_callback_query(callback_id, "V6 睡眠引擎未启用")
+        return {"ok": False, "kind": "v6_sleep_trigger", "error": "sleep_engine_unavailable"}
+    if notifier is not None and callback_id:
+        await notifier.answer_callback_query(callback_id, "正在执行有界睡眠整理...")
+    res, reply_txt = await _execute_v6_sleep_and_format(
+        sleep_engine=sleep_engine,
+        repo=repo,
+        trigger_reason="telegram_button",
+    )
+    if notifier is not None and chat_id:
+        await notifier._post("sendMessage", {"chat_id": chat_id, "text": reply_txt[:3900]})
+    return {"ok": True, "kind": "v6_sleep", "sleep_run": res}
+
+
 async def _dispatch_v6_command(
     *,
     cmd_text: str,
@@ -729,6 +794,7 @@ async def _dispatch_v6_command(
     sleep_engine: Any = None,
     lifecycle: Any = None,
     notifier: Any = None,
+    repo: Any = None,
 ) -> dict[str, Any] | None:
     """Handle V6 Telegram commands (/halt, /resume, /do, /idea, /goals, /sleep)."""
     parts = cmd_text.strip().split()
@@ -739,10 +805,13 @@ async def _dispatch_v6_command(
     if cmd not in {"/halt", "/resume", "/do", "/idea", "/goals", "/sleep"}:
         return None
 
-    async def _reply(msg: str) -> None:
+    async def _reply(msg: str, reply_markup: dict[str, Any] | None = None) -> None:
         if notifier is not None and chat_id:
             try:
-                await notifier._post("sendMessage", {"chat_id": chat_id, "text": msg[:3900]})
+                body: dict[str, Any] = {"chat_id": chat_id, "text": msg[:3900]}
+                if reply_markup is not None:
+                    body["reply_markup"] = reply_markup
+                await notifier._post("sendMessage", body)
             except Exception as exc:
                 logger.warning("telegram.v6_reply_failed", command=cmd, error=str(exc))
 
@@ -808,33 +877,100 @@ async def _dispatch_v6_command(
         return {"ok": True, "kind": "v6_idea", "idea": item}
 
     if cmd == "/goals":
-        goals: list[dict[str, Any]] = []
-        if strategic_goal_manager is not None:
-            goals = await strategic_goal_manager.build_context_for_brain(limit=8)
-        if not goals:
-            await _reply("🎯 当前暂无 ACTIVE 衍生战略目标。")
+        all_goals: list[dict[str, Any]] = []
+        drive_map: dict[str, float] = {}
+        eff_repo = repo or getattr(strategic_goal_manager, "repo", None)
+        if eff_repo is not None:
+            all_goals = await eff_repo.list_strategic_goals(limit=30)
+            try:
+                from sqlalchemy import select
+                from app.storage.models import DriveStateRow
+
+                async with eff_repo.db.session() as s:
+                    d_rows = (await s.execute(select(DriveStateRow))).scalars().all()
+                for d in d_rows:
+                    drive_map[str(d.drive_type)] = float(d.satisfaction)
+            except Exception:
+                pass
+        elif strategic_goal_manager is not None:
+            all_goals = await strategic_goal_manager.list_active(limit=8)
+
+        active_goals = [g for g in all_goals if g.get("status") == "ACTIVE"]
+        closed_goals = [g for g in all_goals if g.get("status") in {"PRUNED", "ACHIEVED"}][:3]
+
+        lines = ["🎯 [AOC 衍生目标树 · L0→L1→L2]"]
+        if drive_map:
+            dr_txt = " | ".join(
+                f"{k} {drive_map[k]:.2f}" for k in ("survival", "reproduction", "curiosity") if k in drive_map
+            )
+            if dr_txt:
+                lines.append(f"L0 基础欲望：{dr_txt}")
+        if not active_goals:
+            lines.append("当前暂无 ACTIVE 衍生长期目标。")
         else:
-            lines = [f"🎯 [活跃衍生战略目标 ({len(goals)})]"]
-            for g in goals:
+            for drv in ("survival", "reproduction", "curiosity"):
+                grp = [g for g in active_goals if str(g.get("parent_drive") or "").lower() == drv]
+                if not grp:
+                    continue
+                lines.append(f"\n▸ L0:{drv} ({len(grp)}项)")
+                for g in grp:
+                    v_score = float(g.get("value_score", 0.5) or 0.5)
+                    p_wt = float(g.get("priority_weight", 1.0) or 1.0)
+                    hist = [h for h in (g.get("evaluation_history") or []) if isinstance(h, dict)]
+                    r_txt = f" | 最近R={hist[-1].get('r_score', 0.5):.2f}" if hist else ""
+                    lines.append(
+                        f"  • [{g.get('value_tier', 'NEUTRAL')} {v_score:.2f} ×{p_wt:.2f}{r_txt}] "
+                        f"{g.get('goal_key')} ({g.get('category')}): {g.get('title')}"
+                    )
+                    lines.append(
+                        f"    胜/败：{int(g.get('tasks_succeeded') or 0)}/{int(g.get('tasks_failed') or 0)} | "
+                        f"投入周期：{int(g.get('cycles_invested') or 0)}"
+                    )
+                    for m in [x for x in (g.get("milestones") or []) if isinstance(x, dict)][:5]:
+                        icon = "✅" if m.get("status") == "done" else "⬜"
+                        lines.append(f"    {icon} {m.get('title') or m.get('milestone_key')}")
+        if closed_goals:
+            lines.append("\n🗂️ 近期完结/淘汰：")
+            for g in closed_goals:
+                reason = f" — {str(g.get('prune_reason') or '')[:80]}" if g.get("prune_reason") else ""
                 lines.append(
-                    f"- [{g.get('value_tier', 'NEUTRAL')} {g.get('value_score', 0.5):.2f}] "
-                    f"{g.get('goal_key')} ({g.get('parent_drive')}/{g.get('category')}): {g.get('title')} [{g.get('progress')}]"
+                    f"  - [{g.get('status')} {float(g.get('value_score', 0.5)):.2f}] "
+                    f"{g.get('goal_key')}: {g.get('title')}{reason}"
                 )
-            await _reply("\n".join(lines))
-        return {"ok": True, "kind": "v6_goals", "count": len(goals), "goals": goals}
+        await _reply("\n".join(lines))
+        return {"ok": True, "kind": "v6_goals", "count": len(active_goals), "goals": active_goals}
 
     # cmd == "/sleep"
-    if sleep_engine is None:
-        await _reply("⚠️ V6 睡眠整理引擎尚未启用。")
-        return {"ok": False, "kind": "v6_sleep", "error": "sleep_engine_unavailable"}
-    res = await sleep_engine.run_sleep_cycle(trigger_reason="telegram_manual")
-    await _reply(
-        f"🌙 [睡眠记忆整理完成: {res.get('status')}]\n"
-        f"编号：{res.get('run_key')}\n"
-        f"整理记忆：{res.get('memories_compacted', 0)} | 清理技能：{res.get('skills_tidied', 0)} | "
-        f"评估目标：{res.get('goals_evaluated', 0)} (剪枝 {res.get('goals_pruned', 0)}) | 释放：{res.get('bytes_reclaimed', 0)}B"
-    )
-    return {"ok": True, "kind": "v6_sleep", "sleep_run": res}
+    eff_repo = repo or getattr(sleep_engine, "repo", None)
+    if arg.lower() in {"run", "trigger", "now"}:
+        if sleep_engine is None:
+            await _reply("⚠️ V6 睡眠整理引擎尚未启用。")
+            return {"ok": False, "kind": "v6_sleep", "error": "sleep_engine_unavailable"}
+        res, txt = await _execute_v6_sleep_and_format(
+            sleep_engine=sleep_engine,
+            repo=eff_repo,
+            trigger_reason="telegram_manual",
+        )
+        await _reply(txt)
+        return {"ok": True, "kind": "v6_sleep", "sleep_run": res}
+
+    runs = await eff_repo.list_sleep_runs(limit=3) if eff_repo is not None else []
+    markup = {"inline_keyboard": [[{"text": "🌙 立即执行一轮安全睡眠整理", "callback_data": "v6_sleep:run"}]]}
+    if not runs:
+        await _reply("🌙 暂无历史睡眠熵减报告。\n发送 `/sleep run` 或点击下方按钮可立即触发一轮整理。", reply_markup=markup)
+        return {"ok": True, "kind": "v6_sleep_report", "count": 0, "runs": []}
+    lines = [f"🌙 [最近睡眠熵减报告 ({len(runs)}条)]"]
+    for r in runs:
+        sm = r.get("summary") if isinstance(r.get("summary"), dict) else {}
+        lines.append(
+            f"- [{r.get('status')}] {r.get('run_key')} ({r.get('trigger_reason')})\n"
+            f"  记忆压缩 {r.get('memories_compacted', 0)} · 技能清理 {r.get('skills_tidied', 0)} · "
+            f"废弃规则 {sm.get('rules_cleaned', 0)} · 目标核算 {r.get('goals_evaluated', 0)}(淘汰 {r.get('goals_pruned', 0)}) · "
+            f"释放 {r.get('bytes_reclaimed', 0)}B · 耗时 {r.get('duration_seconds', 0)}s"
+        )
+    lines.append("\n发送 `/sleep run` 或点击下方按钮可触发新一轮整理（可被 T-1/T0/T1 实时抢占）。")
+    await _reply("\n".join(lines), reply_markup=markup)
+    return {"ok": True, "kind": "v6_sleep_report", "count": len(runs), "runs": runs}
 
 
 class TelegramWebhookHandler:
@@ -981,6 +1117,7 @@ class TelegramWebhookHandler:
                     sleep_engine=self.sleep_engine,
                     lifecycle=self.lifecycle,
                     notifier=self.notifier,
+                    repo=self.repo,
                 )
                 if v6_res is not None:
                     return v6_res
@@ -1033,6 +1170,14 @@ class TelegramWebhookHandler:
         action, nonce = raw_action.split(":", 1)
         action = action.strip().lower()
         nonce = nonce.strip()
+        if action == "v6_sleep" and nonce == "run":
+            return await _handle_v6_sleep_callback(
+                sleep_engine=self.sleep_engine,
+                repo=self.repo,
+                notifier=self.notifier,
+                chat_id=chat_id,
+                callback_id=callback_id,
+            )
         if action in {"evo_approve", "evo_reject"} and nonce and self.proposal_manager is not None:
             approver = f"telegram:{username}({user_id})"
             if action == "evo_approve":
@@ -1231,6 +1376,14 @@ class TelegramPoller:
             if ":" in raw_action:
                 action, nonce = raw_action.split(":", 1)
                 action = action.strip().lower()
+                if action == "v6_sleep" and nonce.strip() == "run":
+                    return await _handle_v6_sleep_callback(
+                        sleep_engine=self.sleep_engine,
+                        repo=self.repo,
+                        notifier=self.notifier,
+                        chat_id=chat_id,
+                        callback_id=str(cb.get("id") or ""),
+                    )
                 if action == "self_edit_revert" and nonce.strip() and self.self_edit_manager is not None:
                     approver = f"telegram:{username}({user_id})"
                     try:
@@ -1343,6 +1496,7 @@ class TelegramPoller:
             sleep_engine=self.sleep_engine,
             lifecycle=self.lifecycle,
             notifier=self.notifier,
+            repo=self.repo,
         )
         if v6_res is not None:
             return v6_res

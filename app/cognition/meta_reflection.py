@@ -871,9 +871,15 @@ class MetaReflectionManager:
             try:
                 sg_prop = dict(output.strategic_goal_proposal)
                 if str(sg_prop.get("title") or "").strip():
+                    from app.cognition.value_evaluator import collect_v6_metrics_snapshot
+
+                    unified_base = {
+                        **current_metrics,
+                        **(await collect_v6_metrics_snapshot(self.repo, now=cur_now)),
+                    }
                     strategic_goal_outcome = await self.strategic_goal_manager.propose_or_activate(
                         sg_prop,
-                        baseline_metrics=current_metrics,
+                        baseline_metrics=unified_base,
                         origin="meta_reflection",
                         allow_replace_lowest=True,
                         now=cur_now,

@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Iterable
 
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -890,7 +890,8 @@ class StateRepository:
 
     # ── memory index ────────────────────────────────────────────────────────
     async def add_memory_index(self, session: AsyncSession | None = None, **fields: Any) -> uuid.UUID:
-        fields = {k: (_jsonable(v) if k != "cycle_id" else v) for k, v in fields.items()}
+        preserve = {"cycle_id", "created_at", "updated_at"}
+        fields = {k: (v if k in preserve else _jsonable(v)) for k, v in fields.items()}
         async with self._use_session(session) as s:
             m = MemoryIndex(**fields)
             s.add(m)
@@ -943,6 +944,14 @@ class StateRepository:
                 )
             ).scalar_one_or_none()
             return self._mem_dict(m) if m else None
+
+    async def delete_memory_indices(self, memory_ids: list[uuid.UUID]) -> int:
+        if not memory_ids:
+            return 0
+        async with self.db.session() as s:
+            await s.execute(delete(MemoryEmbedding).where(MemoryEmbedding.memory_id.in_(memory_ids)))
+            res = await s.execute(delete(MemoryIndex).where(MemoryIndex.id.in_(memory_ids)))
+            return int(res.rowcount or 0)
 
     @staticmethod
     def _mem_dict(m: MemoryIndex) -> dict:

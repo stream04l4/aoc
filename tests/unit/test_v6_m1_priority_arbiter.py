@@ -151,8 +151,14 @@ async def test_v6_m1_five_tier_precedence_and_t1_cannot_preempt_t0(tmp_path: Pat
         assert d_t1.directive is not None
         assert d_t1.directive["directive_key"] == dir_item["directive_key"]
 
-        # Complete T1 directive -> SLEEP can now win when idle & sleep_due
+        # Complete T1 directive -> outbox receipt enqueued, and SLEEP wins when idle & sleep_due
         assert await arb.complete_directive(dir_item["directive_key"], summary="done", succeeded=True)
+        outbox = await repo.list_outbox_events(status="pending", limit=20)
+        assert any(
+            (ev.get("payload") or {}).get("kind") == "v6_directive_completed"
+            and (ev.get("payload") or {}).get("directive_key") == dir_item["directive_key"]
+            for ev in outbox
+        )
         d_sleep = await arb.arbitrate(
             drive_decision=idle_dec,
             drive_states=_drive_states(),
@@ -160,6 +166,24 @@ async def test_v6_m1_five_tier_precedence_and_t1_cannot_preempt_t0(tmp_path: Pat
             sleep_due=(True, "drives_satisfied"),
         )
         assert d_sleep.tier == PRIORITY_SLEEP
+
+        # Strict precedence T2 > routine SLEEP when a base drive wants to act
+        d_t2_over_sleep = await arb.arbitrate(
+            drive_decision=cur_dec,
+            drive_states=_drive_states(),
+            active_strategic_goals=sg_list,
+            sleep_due=(True, "drives_satisfied"),
+        )
+        assert d_t2_over_sleep.tier == PRIORITY_T2
+
+        # Safety-net max_awake_elapsed (>=12h awake) forces SLEEP even with active drive deficit
+        d_sleep_awake = await arb.arbitrate(
+            drive_decision=cur_dec,
+            drive_states=_drive_states(),
+            active_strategic_goals=sg_list,
+            sleep_due=(True, "max_awake_elapsed"),
+        )
+        assert d_sleep_awake.tier == PRIORITY_SLEEP
 
         # 4. When not sleeping, T2 strategic quota (0.10 < 0.25) prioritizes strategic goal
         d_t2_sg = await arb.arbitrate(

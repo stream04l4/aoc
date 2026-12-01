@@ -11,6 +11,7 @@ import { Layout, NavPage } from './components/Layout';
 import { OverviewPage } from './pages/OverviewPage';
 import { MindPage } from './pages/MindPage';
 import { DrivesPage } from './pages/DrivesPage';
+import { StrategySleepPage } from './pages/StrategySleepPage';
 import { TasksPage } from './pages/TasksPage';
 import { MemoryPage } from './pages/MemoryPage';
 import { WorldPage } from './pages/WorldPage';
@@ -196,6 +197,9 @@ export function App() {
           refreshTick={refreshTick}
           onOpenCycle={handleOpenCycle}
         />
+      )}
+      {activePage === 'strategy' && (
+        <StrategySleepPage refreshTick={refreshTick} principal={principal} />
       )}
       {activePage === 'tasks' && (
         <TasksPage

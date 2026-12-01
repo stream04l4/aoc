@@ -110,6 +110,7 @@ async def test_v6_m5_api_control_center_and_auth(tmp_path: Path):
                 ov_halted = await client.get("/v6/observability/overview", headers=hdr)
                 assert ov_halted.status_code == 200
                 assert ov_halted.json()["halted"] is True
+                assert ov_halted.json()["priority_precedence"] == ["T-1", "T0", "T1", "T2", "SLEEP"]
 
                 r_res = await client.post("/v6/control/resume", headers=hdr, json={"reason": "unit_resume"})
                 assert r_res.status_code == 200
@@ -130,16 +131,20 @@ async def test_v6_m5_api_control_center_and_auth(tmp_path: Path):
                 assert i_list.status_code == 200
                 assert len(i_list.json()) == 1
 
-                # Strategic goals CRUD + actions
-                sg_res = await rt.strategic_goal_manager.propose_or_activate(
-                    {
+                # Strategic goals POST + CRUD + actions
+                sg_post = await client.post(
+                    "/v6/strategic-goals",
+                    headers=hdr,
+                    json={
                         "title": "Harden execution latency",
                         "category": "resilience",
                         "parent_drive": "survival",
                         "milestones": ["Benchmark baseline", "Apply patch"],
-                    }
+                    },
                 )
-                gkey = sg_res["goal"]["goal_key"]
+                assert sg_post.status_code == 200
+                assert sg_post.json()["created"] is True
+                gkey = sg_post.json()["goal"]["goal_key"]
                 sg_list = await client.get("/v6/strategic-goals", headers=hdr)
                 assert sg_list.status_code == 200
                 assert any(g["goal_key"] == gkey for g in sg_list.json())
@@ -288,16 +293,52 @@ async def test_v6_m5_telegram_commands_and_quiet_daily_digest(tmp_path: Path):
                     "title": "Build regression armor",
                     "category": "resilience",
                     "parent_drive": "survival",
+                    "milestones": ["Audit flaky specs"],
                 }
             )
             goals_r = await poller.handle_polled_update(_upd(5, "/goals"))
             assert goals_r["kind"] == "v6_goals" and goals_r["count"] == 1
+            assert any("衍生目标树" in p and "Audit flaky specs" in p for p in posted)
 
-            sleep_r = await poller.handle_polled_update(_upd(6, "/sleep"))
+            # /sleep returns read-only report + inline trigger button; /sleep run and callback execute sleep
+            sleep_rep0 = await poller.handle_polled_update(_upd(6, "/sleep"))
+            assert sleep_rep0["kind"] == "v6_sleep_report" and sleep_rep0["count"] == 0
+
+            sleep_r = await poller.handle_polled_update(_upd(7, "/sleep run"))
             assert sleep_r["kind"] == "v6_sleep"
             assert sleep_r["sleep_run"]["status"] == "COMPLETED"
 
-        assert len(posted) >= 6
+            sleep_rep1 = await poller.handle_polled_update(_upd(8, "/sleep"))
+            assert sleep_rep1["kind"] == "v6_sleep_report" and sleep_rep1["count"] == 1
+
+            sleep_cb = await poller.handle_polled_update(
+                {
+                    "update_id": 9,
+                    "callback_query": {
+                        "id": "cb_sleep_1",
+                        "from": {"id": 888, "username": "joel"},
+                        "message": {"chat": {"id": 777}, "message_id": 100},
+                        "data": "v6_sleep:run",
+                    },
+                }
+            )
+            assert sleep_cb["kind"] == "v6_sleep"
+            assert sleep_cb["sleep_run"]["status"] == "COMPLETED"
+
+            from app.notifications.telegram import format_notification_message
+
+            rcpt_txt, _ = format_notification_message(
+                {
+                    "kind": "v6_directive_completed",
+                    "directive_key": do_r["directive"]["directive_key"],
+                    "text": "Check nginx config",
+                    "succeeded": True,
+                    "summary": "All vhosts valid",
+                }
+            )
+            assert "T1 人工指令交付回执" in rcpt_txt and "All vhosts valid" in rcpt_txt
+
+        assert len(posted) >= 9
 
         # HumanBridge quiet daily digest collapses duplicate milestone_report within 24h
         hb = HumanBridge(

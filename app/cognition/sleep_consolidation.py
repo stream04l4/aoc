@@ -121,8 +121,66 @@ class SleepConsolidationEngine:
     async def _phase1_memory_and_world_hygiene(self, cur_now: datetime) -> int:
         compacted = 0
         cutoff_7d = cur_now - timedelta(days=7)
+        cutoff_14d = cur_now - timedelta(days=14)
 
-        # Archive old closed/resolved temporary knowledge topics (never deletes skills/playbooks/halt)
+        # 1a. MemoryIndex deduplication & stale low-IG fragment compaction
+        mem_rows = await self.repo.list_memory_index(limit=300)
+        seen_titles: set[tuple[str, str]] = set()
+        seen_summaries: set[tuple[str, str]] = set()
+        to_delete: list[uuid.UUID] = []
+        pruned_low_ig = 0
+        protected_tags = {"lesson", "prune", "milestone", "constitution", "critical"}
+        for m in mem_rows:
+            mtype = str(m.get("memory_type") or "").strip().lower()
+            importance = float(m.get("importance") or 0.5)
+            norm_title = " ".join(str(m.get("title") or "").strip().lower().split())
+            norm_sum_head = " ".join(str(m.get("summary") or "").strip().lower().split())[:120]
+            if importance >= 0.85 or mtype == "core":
+                if len(norm_title) >= 4:
+                    seen_titles.add((mtype, norm_title))
+                if len(norm_sum_head) >= 12:
+                    seen_summaries.add((mtype, norm_sum_head))
+                continue
+
+            is_dup = (len(norm_title) >= 4 and (mtype, norm_title) in seen_titles) or (
+                len(norm_sum_head) >= 12 and (mtype, norm_sum_head) in seen_summaries
+            )
+            if is_dup and len(to_delete) < 80:
+                try:
+                    to_delete.append(uuid.UUID(str(m["memory_id"])))
+                    continue
+                except (ValueError, KeyError):
+                    pass
+
+            if len(norm_title) >= 4:
+                seen_titles.add((mtype, norm_title))
+            if len(norm_sum_head) >= 12:
+                seen_summaries.add((mtype, norm_sum_head))
+
+            tags_lower = {str(t).strip().lower() for t in (m.get("tags") or []) if str(t).strip()}
+            ig_val = m.get("information_gain")
+            created_dt = _parse_dt(m.get("created_at"))
+            if (
+                mtype == "episodic"
+                and importance < 0.35
+                and ig_val is not None
+                and float(ig_val) < 0.10
+                and created_dt is not None
+                and created_dt < cutoff_14d
+                and not (tags_lower & protected_tags)
+                and pruned_low_ig < 50
+                and len(to_delete) < 80
+            ):
+                try:
+                    to_delete.append(uuid.UUID(str(m["memory_id"])))
+                    pruned_low_ig += 1
+                except (ValueError, KeyError):
+                    pass
+
+        if to_delete and hasattr(self.repo, "delete_memory_indices"):
+            compacted += await self.repo.delete_memory_indices(to_delete)
+
+        # 1b. Archive old closed/resolved temporary knowledge topics (never deletes skills/playbooks/halt)
         topics = await self.repo.list_world_items(kind="knowledge_topic")
         for row in topics:
             st = str(row.get("status") or "").lower()
@@ -139,7 +197,7 @@ class SleepConsolidationEngine:
                 )
                 compacted += 1
 
-        # Trim oldest dialogue_turn buffer beyond rolling 200-item window
+        # 1c. Trim oldest dialogue_turn buffer beyond rolling 200-item window
         turns = await self.repo.list_world_items(kind="dialogue_turn")
         if len(turns) > 200:
             excess = turns[: len(turns) - 200]
@@ -149,13 +207,86 @@ class SleepConsolidationEngine:
 
         return compacted
 
-    async def _phase2_skill_lifecycle_gc(self, cur_now: datetime) -> int:
-        if self.skill_registry is None or not hasattr(self.skill_registry, "audit_and_tidy_validated_skills"):
-            return 0
-        rep = await self.skill_registry.audit_and_tidy_validated_skills(now=cur_now)
-        if not isinstance(rep, dict):
-            return 0
-        return int(rep.get("archived_count") or 0) + int(rep.get("consolidated_enqueued_count") or 0)
+    async def _phase2_skill_and_rule_gc(self, cur_now: datetime) -> tuple[int, int, int]:
+        skills_tidied = 0
+        drafts_expired = 0
+        rules_cleaned = 0
+
+        if self.skill_registry is not None:
+            if hasattr(self.skill_registry, "audit_and_tidy_validated_skills"):
+                rep = await self.skill_registry.audit_and_tidy_validated_skills(now=cur_now)
+                if isinstance(rep, dict):
+                    skills_tidied += int(rep.get("archived_count") or 0) + int(
+                        rep.get("consolidated_enqueued_count") or 0
+                    )
+            if hasattr(self.skill_registry, "expire_stale_draft_skills"):
+                exp_rep = await self.skill_registry.expire_stale_draft_skills(now=cur_now)
+                if isinstance(exp_rep, dict):
+                    drafts_expired = int(exp_rep.get("expired_count") or 0)
+                    skills_tidied += drafts_expired
+
+        cutoff_7d = cur_now - timedelta(days=7)
+        cutoff_14d = cur_now - timedelta(days=14)
+        cutoff_21d = cur_now - timedelta(days=21)
+
+        # Archive rolled-back / deprecated / chronically failing external playbooks
+        playbooks = await self.repo.list_world_items(kind="external_playbook")
+        for row in playbooks:
+            st = str(row.get("status") or "").lower()
+            if st == "archived":
+                continue
+            val = dict(row.get("value") or {}) if isinstance(row.get("value"), dict) else {}
+            upd = _parse_dt(val.get("updated_at")) or _parse_dt(row.get("updated_at")) or _parse_dt(row.get("created_at"))
+            stale_failing = (
+                upd is not None
+                and upd < cutoff_21d
+                and int(val.get("failure_count") or 0) >= 3
+                and int(val.get("success_count") or 0) == 0
+            )
+            if st in {"rolled_back", "deprecated", "stale"} or val.get("active_version") == 0 or stale_failing:
+                await self.repo.upsert_world_item(
+                    kind="external_playbook",
+                    key=row["key"],
+                    value={**val, "archived_reason": "obsolete_rule_sleep_gc", "archived_at": cur_now.isoformat()},
+                    status="archived",
+                    source="sleep_consolidation",
+                )
+                rules_cleaned += 1
+
+        # Archive stale refuted/inconclusive hypotheses (>14d)
+        hyps = await self.repo.list_world_items(kind="hypothesis")
+        for row in hyps:
+            st = str(row.get("status") or "").lower()
+            if st not in {"refuted", "inconclusive"}:
+                continue
+            val = dict(row.get("value") or {}) if isinstance(row.get("value"), dict) else {}
+            upd = _parse_dt(val.get("updated_at")) or _parse_dt(val.get("created_at")) or _parse_dt(row.get("updated_at")) or _parse_dt(row.get("created_at"))
+            if upd is not None and upd < cutoff_14d:
+                await self.repo.upsert_world_item(
+                    kind="hypothesis",
+                    key=row["key"],
+                    value={**val, "archived_reason": f"stale_{st}_sleep_gc"},
+                    status="archived",
+                    source="sleep_consolidation",
+                )
+                rules_cleaned += 1
+
+        # Expire stale unanswered outreach cards (>7d)
+        cards = await self.repo.list_world_items(kind="human_outreach_card", status="open")
+        for row in cards:
+            val = dict(row.get("value") or {}) if isinstance(row.get("value"), dict) else {}
+            upd = _parse_dt(val.get("updated_at")) or _parse_dt(val.get("created_at")) or _parse_dt(row.get("updated_at")) or _parse_dt(row.get("created_at"))
+            if upd is not None and upd < cutoff_7d:
+                await self.repo.upsert_world_item(
+                    kind="human_outreach_card",
+                    key=row["key"],
+                    value={**val, "expired_at": cur_now.isoformat()},
+                    status="expired",
+                    source="sleep_consolidation",
+                )
+                rules_cleaned += 1
+
+        return skills_tidied, drafts_expired, rules_cleaned
 
     async def _phase3_goals_and_ideas(
         self, cur_now: datetime, current_metrics: dict[str, Any]
@@ -258,6 +389,8 @@ class SleepConsolidationEngine:
 
         memories_compacted = 0
         skills_tidied = 0
+        drafts_expired = 0
+        rules_cleaned = 0
         goals_evaluated = 0
         goals_pruned = 0
         ideas_tidied = 0
@@ -277,7 +410,7 @@ class SleepConsolidationEngine:
                 if phase_name == "memory_hygiene":
                     memories_compacted = await self._phase1_memory_and_world_hygiene(cur_now)
                 elif phase_name == "skill_gc":
-                    skills_tidied = await self._phase2_skill_lifecycle_gc(cur_now)
+                    skills_tidied, drafts_expired, rules_cleaned = await self._phase2_skill_and_rule_gc(cur_now)
                 elif phase_name == "goals_and_ideas":
                     goals_evaluated, goals_pruned, ideas_tidied = await self._phase3_goals_and_ideas(
                         cur_now, dict(current_metrics or {})
@@ -294,6 +427,8 @@ class SleepConsolidationEngine:
         summary = {
             "completed_phases": completed_phases,
             "ideas_tidied": ideas_tidied,
+            "drafts_expired": drafts_expired,
+            "rules_cleaned": rules_cleaned,
             "preempted_by_tier": preempted_by,
         }
         ended_at = _ensure_utc(now or utcnow())
@@ -314,7 +449,7 @@ class SleepConsolidationEngine:
             "v6.sleep.completed" if status == "COMPLETED" else "v6.sleep.ended",
             message=(
                 f"Sleep consolidation {run_key} ({status}): "
-                f"memories={memories_compacted}, skills={skills_tidied}, "
+                f"memories={memories_compacted}, skills={skills_tidied}, rules={rules_cleaned}, "
                 f"goals_eval={goals_evaluated}, pruned={goals_pruned}, reclaimed={bytes_reclaimed}B"
             ),
             payload=updated or summary,

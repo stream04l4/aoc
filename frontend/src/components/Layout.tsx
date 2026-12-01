@@ -17,6 +17,7 @@ import {
   LogOut,
   Menu,
   X,
+  Target,
 } from 'lucide-react';
 import { PrincipalInfo } from '../api/client';
 import { Button, cn, StatusBadge } from './ui';
@@ -25,6 +26,7 @@ export type NavPage =
   | 'overview'
   | 'mind'
   | 'drives'
+  | 'strategy'
   | 'tasks'
   | 'memory'
   | 'world'
@@ -53,6 +55,7 @@ export const NAV_ITEMS: {
 }[] = [
   { id: 'overview', group: 'hub', label: '生命体总览', en: 'Overview', icon: Activity },
   { id: 'drives', group: 'kernel', label: '欲望系统', en: 'Drives · Affect', icon: Flame },
+  { id: 'strategy', group: 'kernel', label: '战略与睡眠', en: 'Goals · Sleep · V6', icon: Target },
   { id: 'self-model', group: 'kernel', label: '自我认知', en: 'Self · RSI', icon: Fingerprint },
   { id: 'evolution', group: 'kernel', label: '演化谱系', en: 'Evolution · V5', icon: GitBranch },
   { id: 'governance', group: 'kernel', label: '安全与审批', en: 'Governance', icon: Shield },

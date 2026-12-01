@@ -716,10 +716,15 @@ class AutonomousLoop:
                                     return "T1"
                             return None
 
-                        cur_sleep_metrics = {
-                            f"{dt}_satisfaction": getattr(st, "satisfaction", 0.5)
-                            for dt, st in pre_drives.items()
-                        }
+                        from app.cognition.value_evaluator import collect_v6_metrics_snapshot
+
+                        cur_sleep_metrics = await collect_v6_metrics_snapshot(
+                            self.repo,
+                            organism_id=self.organism_id,
+                            drives=pre_drives,
+                            workspace_root=self.settings.governance.workspace_root,
+                            now=now,
+                        )
                         sleep_res = await self.sleep_engine.run_sleep_cycle(
                             trigger_reason=v6_decision.sleep_trigger_reason or "drives_satisfied",
                             current_metrics=cur_sleep_metrics,
@@ -1356,13 +1361,19 @@ class AutonomousLoop:
                 sg_prop = dict(goal_proposal.strategic_goal_proposal or {})
                 if str(sg_prop.get("title") or "").strip():
                     try:
+                        from app.cognition.value_evaluator import collect_v6_metrics_snapshot
+
                         sg_prop.setdefault("parent_drive", decision.selected_drive)
+                        sg_baseline = await collect_v6_metrics_snapshot(
+                            self.repo,
+                            organism_id=self.organism_id,
+                            drives=pre_drives,
+                            workspace_root=self.settings.governance.workspace_root,
+                            now=now,
+                        )
                         sg_create_res = await self.strategic_goal_manager.propose_or_activate(
                             sg_prop,
-                            baseline_metrics={
-                                f"{dt}_satisfaction": getattr(st, "satisfaction", 0.5)
-                                for dt, st in pre_drives.items()
-                            },
+                            baseline_metrics=sg_baseline,
                             origin="goal_generation",
                             allow_replace_lowest=False,
                             now=now,

@@ -777,11 +777,27 @@ class OrganismRuntime:
                             f"\n探索主线({len(inv_threads)}条活跃) | 已发现渠道: {len(inv_channels)}"
                             + (("\n" + "\n".join(inv_lines)) if inv_lines else "")
                         )
+                    v6_block = ""
+                    try:
+                        halted, _ = await self.priority_arbiter.is_halted()
+                        open_dirs = await self.priority_arbiter.list_open_directives(limit=20)
+                        open_ideas = await self.priority_arbiter.list_open_ideas(limit=20)
+                        active_sgs = await self.strategic_goal_manager.list_active(limit=8)
+                        last_sl = await self.repo.get_latest_sleep_run()
+                        sl_txt = f"{last_sl.get('status')}({last_sl.get('run_key')})" if last_sl else "暂无"
+                        v6_block = (
+                            f"\nV6 状态：{'🛑 T-1急停中' if halted else '🟢 正常仲裁'} | "
+                            f"衍生目标 {len(active_sgs)} 个 | T1指令 {len(open_dirs)} · T2想法 {len(open_ideas)}\n"
+                            f"最近睡眠整理：{sl_txt}"
+                        )
+                    except Exception:
+                        v6_block = ""
                     return (
                         f"AOC-001 ({self.lifecycle.state.value if self.lifecycle else 'UNKNOWN'})\n"
                         f"周期: #{(st or {}).get('cycle_count', 0)}\n"
                         f"内驱力: {dr_line or '暂无数据'}"
                         f"{inv_block}"
+                        f"{v6_block}"
                     )
 
                 self.telegram_poller = TelegramPoller(

@@ -1175,13 +1175,15 @@ class TaskFinalizer:
                             now=now,
                         )
                         if self.value_evaluator is not None:
-                            cur_metrics = {
-                                "survival_satisfaction": getattr(post_drives.get(DriveType.SURVIVAL.value), "satisfaction", 0.5),
-                                "reproduction_satisfaction": getattr(post_drives.get(DriveType.REPRODUCTION.value), "satisfaction", 0.5),
-                                "curiosity_satisfaction": getattr(post_drives.get(DriveType.CURIOSITY.value), "satisfaction", 0.5),
-                                "avg_verified_ig": round(float(verified_ig_val), 4),
-                                "goal_success_rate": 1.0 if (eval_res.goal_achieved and verification_passed) else 0.0,
-                            }
+                            from app.cognition.value_evaluator import collect_v6_metrics_snapshot
+
+                            cur_metrics = await collect_v6_metrics_snapshot(
+                                self.repo,
+                                organism_id=self.organism_id,
+                                drives=post_drives,
+                                workspace_root=getattr(getattr(self.governance, "settings", None), "workspace_root", None),
+                                now=now,
+                            )
                             await self.value_evaluator.evaluate_goal(sg_key, cur_metrics, now=now)
                     except Exception as exc:
                         logger.warning("finalizer.v6_strategic_goal_update_degraded", strategic_goal_key=sg_key, error=str(exc))

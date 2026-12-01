@@ -186,5 +186,10 @@ async def test_v6_m3_risk_assessor_self_approves_safe_work_and_blocks_narrow_red
         blocked_evs = await repo.list_events(limit=10, event_type="v6.risk.redline_blocked")
         assert len(granted_evs) == 2
         assert len(blocked_evs) == 2
+
+        from app.cognition.value_evaluator import collect_v6_metrics_snapshot
+
+        snap = await collect_v6_metrics_snapshot(repo, workspace_root=tmp_path)
+        assert "captured_at" in snap and snap["disk_free_ratio"] > 0.0
     finally:
         await db.dispose()

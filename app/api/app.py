@@ -143,6 +143,16 @@ class StrategicGoalActionRequest(BaseModel):
     priority_weight: float | None = Field(default=None, ge=0.1, le=2.0)
 
 
+class StrategicGoalCreateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    category: str = "capability_leverage"
+    parent_drive: str = "reproduction"
+    secondary_drive: str | None = None
+    description: str = ""
+    milestones: list[dict[str, Any] | str] = Field(default_factory=list)
+    allow_replace_lowest: bool = False
+
+
 class SleepTriggerRequest(BaseModel):
     reason: str = "manual_api"
 
@@ -1179,6 +1189,40 @@ def create_app(
         statuses = (status.strip().upper(),) if status and status.strip() else None
         return await _rt().repo.list_strategic_goals(statuses=statuses, limit=min(max(limit, 1), 200))
 
+    @app.post("/v6/strategic-goals")
+    async def create_strategic_goal_v6(
+        req: StrategicGoalCreateRequest,
+        _: Principal = Depends(require_scope(SCOPE_CONTROL)),
+    ) -> dict[str, Any]:
+        rt = _rt()
+        mgr = getattr(rt, "strategic_goal_manager", None)
+        if mgr is None:
+            raise HTTPException(status_code=503, detail="V6 strategic goal manager is not initialized")
+        from app.cognition.value_evaluator import collect_v6_metrics_snapshot
+
+        baseline = await collect_v6_metrics_snapshot(
+            rt.repo,
+            organism_id=rt.organism_id,
+            workspace_root=rt.settings.governance.workspace_root,
+        )
+        try:
+            res = await mgr.propose_or_activate(
+                {
+                    "title": req.title,
+                    "category": req.category,
+                    "parent_drive": req.parent_drive,
+                    "secondary_drive": req.secondary_drive,
+                    "description": req.description,
+                    "milestones": req.milestones,
+                },
+                baseline_metrics=baseline,
+                origin="operator_api",
+                allow_replace_lowest=req.allow_replace_lowest,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": bool(res.get("created") or res.get("deduplicated")), **res}
+
     @app.post("/v6/strategic-goals/{goal_key}/action")
     async def act_on_strategic_goal_v6(
         goal_key: str,
@@ -1229,7 +1273,14 @@ def create_app(
         eng = getattr(rt, "sleep_engine", None)
         if eng is None:
             raise HTTPException(status_code=503, detail="V6 sleep consolidation engine is not initialized")
-        res = await eng.run_sleep_cycle(trigger_reason=req.reason or "manual_api")
+        from app.cognition.value_evaluator import collect_v6_metrics_snapshot
+
+        cur_metrics = await collect_v6_metrics_snapshot(
+            rt.repo,
+            organism_id=rt.organism_id,
+            workspace_root=rt.settings.governance.workspace_root,
+        )
+        res = await eng.run_sleep_cycle(trigger_reason=req.reason or "manual_api", current_metrics=cur_metrics)
         return {"ok": True, "sleep_run": res}
 
     @app.get("/v6/observability/overview")
@@ -1241,22 +1292,23 @@ def create_app(
         arb = getattr(rt, "priority_arbiter", None)
         halted = False
         halt_state: dict[str, Any] = {}
-        open_directives_cnt = 0
-        open_ideas_cnt = 0
+        open_directives: list[dict[str, Any]] = []
+        open_ideas: list[dict[str, Any]] = []
         if arb is not None:
             halted, halt_state = await arb.is_halted()
-            open_directives_cnt = len(await arb.list_open_directives(limit=50))
-            open_ideas_cnt = len(await arb.list_open_ideas(limit=50))
+            open_directives = await arb.list_open_directives(limit=20)
+            open_ideas = await arb.list_open_ideas(limit=20)
         sg_rows = await rt.repo.list_strategic_goals(limit=50)
         by_status: dict[str, int] = {}
         for g in sg_rows:
             st = str(g.get("status") or "UNKNOWN")
             by_status[st] = by_status.get(st, 0) + 1
         active_sgs = [g for g in sg_rows if g.get("status") == "ACTIVE"]
-        latest_sleep = await rt.repo.get_latest_sleep_run()
+        sleep_runs = await rt.repo.list_sleep_runs(limit=5)
+        latest_sleep = sleep_runs[0] if sleep_runs else None
         return {
             "read_only": True,
-            "priority_precedence": ["T-1", "T0", "T1", "SLEEP", "T2"],
+            "priority_precedence": ["T-1", "T0", "T1", "T2", "SLEEP"],
             "flags": {
                 "v6_priority_arbiter_enabled": bool(kv3.v6_priority_arbiter_enabled),
                 "v6_strategic_goals_enabled": bool(kv3.v6_strategic_goals_enabled),
@@ -1269,14 +1321,17 @@ def create_app(
             },
             "halted": halted,
             "halt_state": halt_state,
-            "open_directives_count": open_directives_cnt,
-            "open_ideas_count": open_ideas_cnt,
+            "open_directives_count": len(open_directives),
+            "open_ideas_count": len(open_ideas),
+            "open_directives": open_directives[:10],
+            "open_ideas": open_ideas[:10],
             "strategic_goals_summary": {
                 "total": len(sg_rows),
                 "by_status": by_status,
                 "active": active_sgs,
             },
             "latest_sleep_run": latest_sleep,
+            "recent_sleep_runs": sleep_runs,
         }
 
     # V2.1 AOC Control Center read-only API router (enforces Bearer Token + SCOPE_READ)

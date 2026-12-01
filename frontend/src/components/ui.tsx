@@ -173,6 +173,18 @@ const BADGE_STYLES: Record<string, string> = {
   STAGE1_FAILED: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
   STAGE2_REJECTED: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
   L3: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+  // V6 Strategic Goals, Priority & Sleep
+  HIGH_VALUE: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+  NEUTRAL: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30',
+  LOW_VALUE: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+  PRUNED: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+  PREEMPTED: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+  HALTED: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+  'T-1': 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+  T0: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+  T1: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
+  T2: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30',
+  SLEEP: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
 };
 
 export function StatusBadge({

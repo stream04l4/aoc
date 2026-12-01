@@ -5,7 +5,7 @@ Strict precedence hierarchy:
   > T0  (Survival Preemption — never preempted by T1 or T2)
   > T1  (Explicit Human Directive — capped at T1, bounded streak so background can breathe)
   > T2  (Derived Strategic Goals + Base Drive Exploration + Idea Pool)
-  > SLEEP (Bounded, preemptible sleep consolidation cycle)
+  > SLEEP (Bounded, preemptible sleep consolidation cycle when drives satisfied or max-awake reached)
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from app.core.enums import NO_DRIVE, DriveType
 from app.drives.interfaces import DriveDecision, DriveState
 from app.observability.logging import get_logger
 from app.perception.interfaces import utcnow
+from app.storage.outbox import OutboxEventType
 from app.storage.repository import StateRepository
 
 logger = get_logger("aoc.cognition.priority_arbiter")
@@ -255,6 +256,7 @@ class GoalPriorityArbiter:
         summary: str = "",
         succeeded: bool = True,
         goal_id: str | None = None,
+        enqueue_receipt: bool = True,
         now: datetime | None = None,
     ) -> bool:
         clean_key = str(directive_key or "").strip()
@@ -286,6 +288,20 @@ class GoalPriorityArbiter:
             message=f"T1 directive {clean_key} {'succeeded' if succeeded else 'failed'}",
             payload=val,
         )
+        if enqueue_receipt:
+            await self.repo.enqueue_outbox_event(
+                event_type=OutboxEventType.NOTIFICATION_DISPATCH,
+                idempotency_key=f"notify:v6_directive_done:{clean_key}",
+                payload={
+                    "kind": "v6_directive_completed",
+                    "directive_key": clean_key,
+                    "text": str(val.get("text") or "")[:200],
+                    "succeeded": bool(succeeded),
+                    "summary": str(summary or "")[:400],
+                    "chat_id": val.get("chat_id"),
+                    "goal_id": val.get("goal_id"),
+                },
+            )
         return True
 
     # ── T2 Idea Pool ────────────────────────────────────────────────────────
@@ -440,8 +456,14 @@ class GoalPriorityArbiter:
 
         self._consecutive_t1 = 0
 
-        # 4. SLEEP: Bounded, preemptible consolidation cycle when safe & due
-        if not has_inflight_tasks and sleep_due[0]:
+        # 4. T2 vs SLEEP (strict precedence: T-1 > T0 > T1 > T2 > SLEEP).
+        # Routine SLEEP enters when drives are already satisfied (NO_DRIVE), OR as a
+        # 12h max-awake safety net (`max_awake_elapsed`) when no in-flight task runs.
+        if (
+            not has_inflight_tasks
+            and sleep_due[0]
+            and (drive_decision.selected_drive == NO_DRIVE or str(sleep_due[1] or "") == "max_awake_elapsed")
+        ):
             return PriorityDecision(
                 tier=PRIORITY_SLEEP,
                 selected_drive=NO_DRIVE,
