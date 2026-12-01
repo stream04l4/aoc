@@ -3,7 +3,7 @@
 Per-schema expand-only migration (safe across both PostgreSQL public / candidate
 schemas and SQLite unit tests). Fully reversible via `downgrade()`.
 
-Revision ID: 0012_v6_strategic_goals_and_sleep
+Revision ID: 0012_v6_strategic_goals_sleep
 Revises: 0011_v5_evolution_control_plane
 Create Date: 2026-12-01
 """
@@ -14,7 +14,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision = "0012_v6_strategic_goals_and_sleep"
+revision = "0012_v6_strategic_goals_sleep"
 down_revision = "0011_v5_evolution_control_plane"
 branch_labels = None
 depends_on = None

@@ -47,6 +47,10 @@ def test_v6_m5_alembic_0012_upgrade_and_downgrade_roundtrip(tmp_path: Path, monk
 
         command.upgrade(cfg, "head")
         eng = create_engine(f"sqlite:///{db_file}")
+        with eng.connect() as conn:
+            ver = conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+        assert ver == "0012_v6_strategic_goals_sleep"
+        assert len(ver) <= 32
         insp = inspect(eng)
         assert {"strategic_goals", "sleep_consolidation_runs"} <= set(insp.get_table_names())
         ag_cols = {c["name"] for c in insp.get_columns("active_goals")}
