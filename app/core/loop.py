@@ -31,6 +31,7 @@ from typing import Any, Sequence
 from app.agents.registry import AgentRegistry
 from app.cognition.brain import CognitionBrain
 from app.cognition.gateway import LLMGateway, LLMGatewayInterface
+from app.cognition.llm_adapter import BrainTimeoutError
 from app.cognition.goal_dedup import (
     GoalDedupEngine,
     compute_cooldown_until,
@@ -1870,7 +1871,10 @@ class AutonomousLoop:
                 await self._record_llm_usage("generate_goal", gp.usage, cycle_id)
                 return gp
             except BrainError as exc:
-                logger.warning("cycle.goal_gen_failed", error=str(exc))
+                if isinstance(exc, BrainTimeoutError):
+                    logger.warning("cycle.goal_gen_timeout", error=str(exc))
+                else:
+                    logger.warning("cycle.goal_gen_failed", error=str(exc))
 
         # Deterministic survival fallback when LLM is down in emergency mode
         if cog_ctx.decision.selected_drive == DriveType.SURVIVAL.value:
@@ -1900,7 +1904,10 @@ class AutonomousLoop:
                 await self._record_llm_usage("plan", ap.usage, cycle_id)
                 return ap
             except BrainError as exc:
-                logger.warning("cycle.plan_failed", error=str(exc))
+                if isinstance(exc, BrainTimeoutError):
+                    logger.warning("cycle.plan_timeout", error=str(exc))
+                else:
+                    logger.warning("cycle.plan_failed", error=str(exc))
 
         if cog_ctx.decision.selected_drive == DriveType.SURVIVAL.value and cog_ctx.goal:
             return ActionPlan(

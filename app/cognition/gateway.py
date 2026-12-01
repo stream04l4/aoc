@@ -25,7 +25,7 @@ import httpx
 from pydantic import BaseModel
 
 from app.cognition.interfaces import BrainError, LLMUsage
-from app.cognition.llm_adapter import OpenAICompatibleLLMAdapter
+from app.cognition.llm_adapter import BrainTimeoutError, OpenAICompatibleLLMAdapter
 from app.core.config import BudgetSettings, LLMSettings
 from app.observability.logging import get_logger
 from app.perception.interfaces import utcnow
@@ -118,6 +118,7 @@ class LLMGateway(LLMGatewayInterface):
 
         # Circuit breaker state
         self._consecutive_http_failures: int = 0
+        self._http_timeout_count: int = 0
         self._circuit_open_until: float = 0.0
 
     @contextmanager
@@ -323,7 +324,17 @@ class LLMGateway(LLMGatewayInterface):
                 return content, usage
             except Exception as exc:
                 err_msg = str(exc)
+                is_timeout = isinstance(exc, BrainTimeoutError)
+                if is_timeout:
+                    logger.warning(
+                        "llm_gateway.timeout",
+                        operation=operation,
+                        attempt=attempt,
+                        error=err_msg[:200],
+                    )
                 async with self._state_lock:
+                    if is_timeout:
+                        self._http_timeout_count += 1
                     self._consecutive_http_failures += 1
                     threshold = max(1, int(self.budget.circuit_breaker_threshold))
                     if self._consecutive_http_failures >= threshold:
@@ -451,11 +462,17 @@ class LLMGateway(LLMGatewayInterface):
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             return {"available": False, "latency_ms": latency_ms, "error": str(exc)}
 
+    @property
+    def http_timeout_count(self) -> int:
+        """Total LLM HTTP/read timeout count observed by this gateway."""
+        return self._http_timeout_count
+
     def snapshot_metrics(self) -> dict[str, Any]:
         return {
             "active_calls": self._active_calls,
             "peak_concurrent_calls": self._peak_concurrent_calls,
             "consecutive_http_failures": self._consecutive_http_failures,
+            "http_timeout_count": self._http_timeout_count,
             "circuit_open": self.circuit_open,
             "tracked_cycles": len(self._cycle_calls),
             "at": utcnow().isoformat(),

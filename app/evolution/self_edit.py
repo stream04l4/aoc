@@ -22,6 +22,7 @@ import asyncio
 import difflib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -98,6 +99,86 @@ def _strip_rel_prefix(raw_path: str) -> str:
     while text.startswith("./"):
         text = text[2:]
     return text.lstrip("/")
+
+
+_SELF_EDIT_TITLE_FILLER_RE = re.compile(
+    r"隔离分支|自编辑|自主自编辑|执行待办|evo/auto|self[-_ ]edit|pending",
+    re.IGNORECASE,
+)
+_SELF_EDIT_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "evo",
+        "auto",
+        "self",
+        "edit",
+        "pending",
+        "implement",
+        "complete",
+        "add",
+        "fix",
+        "for",
+        "and",
+        "the",
+        "with",
+        "into",
+        "分支",
+        "实现",
+        "增加",
+        "修复",
+        "隔离",
+        "补丁",
+        "待办",
+        "执行",
+    }
+)
+_ASCII_TOK_RE = re.compile(r"[a-z0-9_]{2,}")
+_CJK_SEQ_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+
+
+def _core_target_set(files: list[str] | None) -> set[str]:
+    """Normalize non-test target paths so test filenames do not mask or inflate overlap."""
+    out: set[str] = set()
+    for raw in files or []:
+        norm = _strip_rel_prefix(str(raw or ""))
+        if norm and not norm.startswith("tests/"):
+            out.add(norm)
+    return out
+
+
+def _title_tokens(text: str) -> set[str]:
+    """Extract normalized ASCII tokens and CJK bigrams for fuzzy self-edit title matching."""
+    cleaned = _SELF_EDIT_TITLE_FILLER_RE.sub(" ", str(text or "").lower())
+    tokens = {tok for tok in _ASCII_TOK_RE.findall(cleaned) if tok not in _SELF_EDIT_STOPWORDS}
+    for seg in _CJK_SEQ_RE.findall(cleaned):
+        for idx in range(len(seg) - 1):
+            bg = seg[idx : idx + 2]
+            if bg not in _SELF_EDIT_STOPWORDS:
+                tokens.add(bg)
+    return tokens
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return float(len(a & b)) / float(len(a | b))
+
+
+def _is_duplicate_proposal(
+    new_title: str,
+    new_targets: list[str],
+    existing_title: str,
+    existing_files: list[str],
+) -> tuple[bool, str]:
+    """Return ``(True, reason)`` if two self-edit proposals touch the same code or theme."""
+    new_core = _core_target_set(new_targets)
+    ex_core = _core_target_set(existing_files)
+    if new_core and ex_core and (new_core <= ex_core or _jaccard(new_core, ex_core) >= 0.50):
+        return True, f"target_overlap:{','.join(sorted(new_core & ex_core))}"
+    nt = _title_tokens(new_title)
+    et = _title_tokens(existing_title)
+    if len(nt) >= 2 and len(et) >= 2 and _jaccard(nt, et) >= 0.50:
+        return True, "title_similarity"
+    return False, ""
 
 
 def _should_ignore_rel_path(rel_path: str) -> bool:
@@ -223,6 +304,70 @@ class SelfEditManager:
         )
         return merged
 
+    def _is_commit_unmerged_on_branch(self, commit_sha: str) -> bool:
+        """Return True while ``commit_sha`` exists on ``self.target_branch`` and is unmerged into ``main``."""
+        sha = str(commit_sha or "").strip()
+        if not sha:
+            return True
+        if self._git(self.repo_root, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
+            # Conservative fallback when running against synthetic/mock commit SHAs in tests
+            return True
+        target_ref = f"refs/heads/{self.target_branch}"
+        if self._git(self.repo_root, "rev-parse", "--verify", target_ref).returncode != 0:
+            return False
+        if self._git(self.repo_root, "merge-base", "--is-ancestor", sha, target_ref).returncode != 0:
+            return False
+        if (
+            self._git(self.repo_root, "rev-parse", "--verify", "refs/heads/main").returncode == 0
+            and self._git(self.repo_root, "merge-base", "--is-ancestor", sha, "refs/heads/main").returncode == 0
+        ):
+            return False
+        return True
+
+    async def _find_duplicate_proposal(
+        self,
+        *,
+        clean_title: str,
+        clean_targets: list[str],
+        queue_key: str | None,
+    ) -> dict[str, Any] | None:
+        open_rows = await self.state_repo.list_world_items(kind="self_edit_queue", status="open")
+        for row in open_rows:
+            existing_key = str(row.get("key") or "")
+            if queue_key and existing_key == queue_key:
+                continue
+            val = row.get("value") if isinstance(row.get("value"), dict) else {}
+            existing_title = str(val.get("title") or "")
+            existing_files = [str(p) for p in list(val.get("target_files") or []) if str(p).strip()]
+            dup, reason = _is_duplicate_proposal(clean_title, clean_targets, existing_title, existing_files)
+            if dup:
+                return {
+                    "skipped_reason": "duplicate_open_queue",
+                    "match_reason": reason,
+                    "matched_key": existing_key,
+                    "matched_title": existing_title,
+                }
+
+        state = await self.get_state()
+        for commit_item in list(state.get("pending_commits") or []):
+            if not isinstance(commit_item, dict):
+                continue
+            commit_sha = str(commit_item.get("commit_sha") or "").strip()
+            if not self._is_commit_unmerged_on_branch(commit_sha):
+                continue
+            existing_title = str(commit_item.get("title") or "")
+            existing_files = [str(p) for p in list(commit_item.get("changed_files") or []) if str(p).strip()]
+            dup, reason = _is_duplicate_proposal(clean_title, clean_targets, existing_title, existing_files)
+            if dup:
+                return {
+                    "skipped_reason": "duplicate_pending_commit",
+                    "match_reason": reason,
+                    "matched_proposal_key": commit_item.get("proposal_key"),
+                    "matched_commit_sha": commit_sha,
+                    "matched_title": existing_title,
+                }
+        return None
+
     async def enqueue_self_edit(
         self,
         *,
@@ -235,6 +380,7 @@ class SelfEditManager:
         source: str = "meta_reflection",
         priority: int = 2,
         queue_key: str | None = None,
+        allow_duplicate: bool = False,
     ) -> dict[str, Any]:
         clean_title = str(title or "").strip()[:160]
         clean_targets = [
@@ -242,6 +388,20 @@ class SelfEditManager:
             for p in (target_files or [])
             if str(p).strip()
         ][:30]
+        if not allow_duplicate:
+            dup_match = await self._find_duplicate_proposal(
+                clean_title=clean_title,
+                clean_targets=clean_targets,
+                queue_key=queue_key,
+            )
+            if dup_match is not None:
+                res_payload = {"enqueued": False, "deduplicated": True, **dup_match}
+                await self.state_repo.log_event(
+                    "self_edit.enqueue_deduplicated",
+                    message=f"Skipped duplicate self-edit '{clean_title}' ({dup_match['skipped_reason']}: {dup_match['match_reason']})",
+                    payload={"title": clean_title, "target_files": clean_targets, **res_payload},
+                )
+                return res_payload
         q_key = (queue_key or f"self_edit:{uuid.uuid4().hex[:10]}").strip()[:120]
         now_iso = utcnow().isoformat()
         payload = {
@@ -1042,18 +1202,28 @@ class SelfEditManager:
         if pc_target and pc_target not in eff_targets:
             eff_targets.insert(0, pc_target)
 
-        if not pc_target:
+        async def _enqueue_fallback(
+            default_mode: str,
+            *,
+            prob_summary: str = reason,
+            desired: str = "",
+            extra: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
             q_res = await self.enqueue_self_edit(
                 title=title,
                 target_files=eff_targets,
-                problem_summary=reason,
-                desired_change=desired_change or expected_benefit or reason or title,
+                problem_summary=prob_summary,
+                desired_change=desired or desired_change or expected_benefit or reason or title,
                 test_plan=test_plan,
                 rollback_plan=rollback_plan,
                 source="meta_reflection",
                 priority=2,
             )
-            return {"ok": True, "mode": "queued_for_codex", "committed": False, **q_res}
+            mode = "deduplicated_skip" if q_res.get("deduplicated") else default_mode
+            return {"ok": True, "mode": mode, "committed": False, **(extra or {}), **q_res}
+
+        if not pc_target:
+            return await _enqueue_fallback("queued_for_codex")
 
         ok_t, viols, _ = self.validate_target_files([pc_target])
         if not ok_t:
@@ -1067,17 +1237,11 @@ class SelfEditManager:
             return {"ok": False, "committed": False, "stage": "CONSTITUTIONAL_REJECTED", "violations": viols}
 
         if not can_go:
-            q_res = await self.enqueue_self_edit(
-                title=title,
-                target_files=eff_targets,
-                problem_summary=reason,
-                desired_change=desired_change or str(pc.get("hypothesis") or expected_benefit or title),
-                test_plan=test_plan,
-                rollback_plan=rollback_plan,
-                source="meta_reflection",
-                priority=2,
+            return await _enqueue_fallback(
+                "queued_due_to_cooldown",
+                desired=desired_change or str(pc.get("hypothesis") or expected_benefit or title),
+                extra={"cooldown_reason": gate_reason},
             )
-            return {"ok": True, "mode": "queued_due_to_cooldown", "committed": False, "cooldown_reason": gate_reason, **q_res}
 
         meta = await self.prepare_codex_worktree(
             title=title,
@@ -1097,17 +1261,12 @@ class SelfEditManager:
                 stage=ProposalStage.STAGE1_FAILED.value,
                 stage1_report={"passed": False, "violations": [f"direct_patch_fallback:{exc}"]},
             )
-            q_res = await self.enqueue_self_edit(
-                title=title,
-                target_files=eff_targets,
-                problem_summary=f"{reason} (direct patch fallback: {exc})",
-                desired_change=desired_change or str(pc.get("hypothesis") or json.dumps(pc, ensure_ascii=False)[:600]),
-                test_plan=test_plan,
-                rollback_plan=rollback_plan,
-                source="meta_reflection",
-                priority=2,
+            return await _enqueue_fallback(
+                "queued_for_codex",
+                prob_summary=f"{reason} (direct patch fallback: {exc})",
+                desired=desired_change or str(pc.get("hypothesis") or json.dumps(pc, ensure_ascii=False)[:600]),
+                extra={"fallback_reason": str(exc)},
             )
-            return {"ok": True, "mode": "queued_for_codex", "committed": False, "fallback_reason": str(exc), **q_res}
 
         res = await self.review_and_finalize_worktree(
             self_edit_meta=meta,

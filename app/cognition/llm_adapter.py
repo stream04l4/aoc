@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -10,6 +11,7 @@ from typing import Any, Awaitable, Callable, TypeVar
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from app.cognition.context_compactor import shorten_context_for_retry
 from app.cognition.interfaces import BrainError, BrainSchemaError, LLMUsage
 from app.core.config import LLMSettings
 from app.observability.logging import get_logger
@@ -71,6 +73,29 @@ def classify_schema_retry_error(exc: Exception, raw_content: str | None) -> str:
     if isinstance(exc, json.JSONDecodeError) or "unterminated string" in msg or "eof" in msg:
         return "unterminated_json"
     return "validation_error"
+
+
+class BrainTimeoutError(BrainError):
+    """LLM request timed out before a response completed."""
+
+
+_TIMEOUT_EXC_TYPES: tuple[type[BaseException], ...] = (
+    httpx.TimeoutException,
+    asyncio.TimeoutError,
+    TimeoutError,
+)
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` or its cause chain is a timeout exception."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, _TIMEOUT_EXC_TYPES):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 class OpenAICompatibleLLMAdapter:
@@ -175,16 +200,43 @@ class OpenAICompatibleLLMAdapter:
                     except Exception:
                         pass
                 if attempt < max_attempts:
-                    messages.append({"role": "assistant", "content": raw_text[:2000]})
-                    messages.append(
-                        {
+                    if category in {"empty_content", "unterminated_json"} and isinstance(user_payload, dict):
+                        keep_items = 2 if attempt == 1 else 1
+                        max_item_chars = 120 if attempt == 1 else 80
+                        messages[1] = {
                             "role": "user",
-                            "content": (
-                                f"Your previous response failed JSON/schema validation:\n{last_error[:800]}\n"
-                                "Return ONLY a corrected valid JSON object matching the schema."
+                            "content": json.dumps(
+                                shorten_context_for_retry(
+                                    user_payload,
+                                    keep_items=keep_items,
+                                    max_item_chars=max_item_chars,
+                                ),
+                                ensure_ascii=False,
+                                default=str,
                             ),
                         }
-                    )
+                        if raw_text:
+                            messages.append({"role": "assistant", "content": raw_text[:400]})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Your previous response failed JSON/schema validation ({category}): {last_error[:400]}\n"
+                                    "Return ONLY one compact, complete valid JSON object matching the schema."
+                                ),
+                            }
+                        )
+                    else:
+                        messages.append({"role": "assistant", "content": raw_text[:2000]})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Your previous response failed JSON/schema validation:\n{last_error[:800]}\n"
+                                    "Return ONLY a corrected valid JSON object matching the schema."
+                                ),
+                            }
+                        )
 
         raise BrainSchemaError(
             f"Operation '{operation}' failed schema validation after {max_attempts} attempt(s): {last_error}"
@@ -230,6 +282,8 @@ class OpenAICompatibleLLMAdapter:
             body = resp.json()
         except Exception as exc:
             LLM_CALLS.labels(operation=operation, result="http_error").inc()
+            if _is_timeout_error(exc):
+                raise BrainTimeoutError(f"LLM request timed out for '{operation}': {exc}") from exc
             raise BrainError(f"LLM HTTP request failed for '{operation}': {exc}") from exc
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
