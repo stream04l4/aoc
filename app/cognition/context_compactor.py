@@ -342,3 +342,58 @@ def compact_interest_portfolio(items: list[dict[str, Any]], *, max_items: int = 
 
 def estimate_payload_chars(payload: Any) -> int:
     return len(json.dumps(payload, ensure_ascii=False, default=str))
+
+
+_RETRY_KEEP_ESSENTIALS: frozenset[str] = frozenset(
+    {
+        "drives",
+        "decision",
+        "assessment",
+        "budget_remaining",
+        "available_agents",
+    }
+)
+
+
+def _shrink_retry_item(item: Any, max_chars: int) -> Any:
+    """Bound one item's string fields for a compacted schema retry prompt."""
+    if isinstance(item, dict):
+        return {
+            key: (_trim_text(value, max_chars) if isinstance(value, str) else value)
+            for key, value in item.items()
+        }
+    if isinstance(item, str):
+        return _trim_text(item, max_chars)
+    return item
+
+
+def shorten_context_for_retry(
+    user_payload: dict[str, Any],
+    *,
+    keep_items: int = 2,
+    max_item_chars: int = 120,
+) -> dict[str, Any]:
+    """Return a compacted copy of ``user_payload`` for bounded empty/truncated JSON retries.
+
+    Preserves decision essentials (drives, decision, assessment, budget_remaining,
+    available_agents) at full list count with trimmed text fields, while capping all
+    other background lists to ``keep_items`` with trimmed string fields. Never mutates input.
+    """
+    if not isinstance(user_payload, dict):
+        return {}
+    keep = max(0, int(keep_items))
+    shortened: dict[str, Any] = {}
+    for key, value in user_payload.items():
+        if isinstance(value, list):
+            items = value if key in _RETRY_KEEP_ESSENTIALS else value[:keep]
+            shortened[key] = [_shrink_retry_item(item, max_item_chars) for item in items]
+        elif isinstance(value, dict):
+            shortened[key] = {
+                sub_key: (_trim_text(sub_value, max_item_chars) if isinstance(sub_value, str) else sub_value)
+                for sub_key, sub_value in value.items()
+            }
+        elif isinstance(value, str):
+            shortened[key] = _trim_text(value, max_item_chars)
+        else:
+            shortened[key] = value
+    return shortened
