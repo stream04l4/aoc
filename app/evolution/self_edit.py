@@ -18,6 +18,7 @@ Approved commits advance ONLY the isolated branch `evo/auto` (default) with a ro
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import difflib
 import json
@@ -192,6 +193,103 @@ def _should_ignore_rel_path(rel_path: str) -> bool:
     if low_last in _HARNESS_IGNORE_FILENAMES or low_last.endswith(".pyc") or parts[-1].startswith(".aoc_"):
         return True
     return any(p in _HARNESS_IGNORE_PARTS for p in parts)
+
+
+_NON_CODE_APP_EXTS: frozenset[str] = frozenset({".json", ".sha256", ".md", ".txt"})
+
+
+def _extract_module_imports(py_path: Path, rel_posix: str) -> set[str]:
+    """Parse one Python file and return dotted module/symbol import targets."""
+    try:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=rel_posix)
+    except Exception:
+        return set()
+    pkg_parts = rel_posix.split("/")[:-1]
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name:
+                    imported.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base_mod = node.module or ""
+            if node.level and node.level > 0:
+                up = node.level - 1
+                anchor = pkg_parts[: len(pkg_parts) - up] if up < len(pkg_parts) else []
+                resolved = ".".join([*anchor, *(base_mod.split(".") if base_mod else [])])
+            else:
+                resolved = base_mod
+            if resolved:
+                imported.add(resolved)
+                for alias in node.names:
+                    if alias.name and alias.name != "*":
+                        imported.add(f"{resolved}.{alias.name}")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "import_module"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            imported.add(node.args[0].value.strip())
+    return imported
+
+
+def check_runtime_wiring(wt_path: Path, untracked_files: list[str] | None) -> list[str]:
+    """Ensure new Python modules under app/ are wired into existing runtime files and ban non-code artifacts in app/."""
+    untracked = [_strip_rel_prefix(p) for p in (untracked_files or []) if str(p).strip()]
+    if not untracked:
+        return []
+    violations: list[str] = []
+    untracked_set = set(untracked)
+    new_app_py: list[str] = []
+    for rel in untracked:
+        if not rel.startswith("app/"):
+            continue
+        suf = Path(rel).suffix.lower()
+        if suf in _NON_CODE_APP_EXTS:
+            violations.append(f"non_code_artifact_in_app:{rel}")
+        elif suf == ".py" and Path(rel).name != "__init__.py":
+            new_app_py.append(rel)
+
+    if not new_app_py:
+        return violations
+
+    # Collect imports from all existing (non-untracked) runtime files under app/ and main.py
+    runtime_imports: set[str] = set()
+    app_dir = wt_path / "app"
+    candidates: list[Path] = []
+    if app_dir.is_dir():
+        candidates.extend(sorted(app_dir.rglob("*.py")))
+    main_py = wt_path / "main.py"
+    if main_py.is_file():
+        candidates.append(main_py)
+
+    for py_path in candidates:
+        rel_posix = py_path.relative_to(wt_path).as_posix()
+        if rel_posix in untracked_set:
+            continue
+        runtime_imports.update(_extract_module_imports(py_path, rel_posix))
+
+    # Cache imports inside newly added __init__.py files to allow clean new subpackages
+    # ONLY when an existing runtime file imports that subpackage directly.
+    init_imports_cache: dict[str, set[str]] = {}
+    for rel_py in new_app_py:
+        mod_name = rel_py[:-3].replace("/", ".")
+        if mod_name in runtime_imports:
+            continue
+        pkg_name = mod_name.rsplit(".", 1)[0]
+        init_rel = pkg_name.replace(".", "/") + "/__init__.py"
+        if pkg_name in runtime_imports and init_rel in untracked_set and (wt_path / init_rel).is_file():
+            if init_rel not in init_imports_cache:
+                init_imports_cache[init_rel] = _extract_module_imports(wt_path / init_rel, init_rel)
+            if mod_name in init_imports_cache[init_rel]:
+                continue
+        violations.append(
+            f"unwired_new_app_module:{rel_py} (must be imported and wired into an existing runtime module under app/ or main.py)"
+        )
+    return violations
 
 
 def _needs_container_restart(changed_files: list[str]) -> bool:
@@ -682,6 +780,7 @@ class SelfEditManager:
         return {
             "changed_files": changed_files,
             "deleted_files": deleted_files,
+            "untracked_files": sorted(set(untracked_files)),
             "file_overrides": file_overrides,
             "unified_diff": unified_diff,
             "changed_lines_count": changed_lines_count,
@@ -880,6 +979,7 @@ class SelfEditManager:
             ok_t, t_viol, _ = self.validate_target_files(changed_files)
             if not ok_t:
                 pre_violations.extend(t_viol)
+            pre_violations.extend(check_runtime_wiring(wt_path, list(changes.get("untracked_files") or [])))
 
             prop = await self.proposal_manager.resolve_proposal(prop_id or prop_key)
             if prop is None:

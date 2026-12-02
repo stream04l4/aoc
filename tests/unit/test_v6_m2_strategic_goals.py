@@ -125,5 +125,21 @@ async def test_v6_m2_strategic_goals_hierarchy_cap_dedup_and_milestone_completio
         st2 = await mgr.record_task_outcome(g1_key, succeeded=True, verified_ig=0.81)
         assert st2["status"] == "ACHIEVED"
         assert len(await mgr.list_active()) == 3
+
+        # 4. Alias category normalization (e.g., reliability -> resilience) and unknown rejection
+        g_alias = await mgr.propose_or_activate(
+            StrategicGoalCandidate(
+                title="加固网关结构化输出可靠性",
+                category="reliability",
+                parent_drive="reproduction",
+            )
+        )
+        assert g_alias["created"] is True
+        assert g_alias["goal"]["category"] == "resilience"
+
+        with pytest.raises(ValueError, match="Invalid category"):
+            await mgr.propose_or_activate(
+                StrategicGoalCandidate(title="Invalid category test", category="nonsense_cat", parent_drive="curiosity")
+            )
     finally:
         await db.dispose()

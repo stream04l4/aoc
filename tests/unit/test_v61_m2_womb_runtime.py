@@ -232,3 +232,134 @@ async def test_v61_m2_blank_slate_memory_init_skips_bootstrap_seeding(tmp_path: 
         assert res_pub["indexed_count"] == 1
     finally:
         await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_v61_m2_baseline_teardown_releases_single_embryo_lock_and_probe_bugfix_passes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import json
+    import os
+    import sys
+    from app.evolution.womb_evaluator import _build_in_womb_probe_script
+    from app.verifier.protocol import WombRunTrialRequest
+
+    # 1. Verify _build_in_womb_probe_script runs cleanly with bugfix_ok=True and errors=[]
+    probe_ws = tmp_path / "probe_ws"
+    probe_script = _build_in_womb_probe_script("salt_xyz_99", str(probe_ws))
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(PROJECT_ROOT)
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    probe_out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert probe_out["bugfix_ok"] is True
+    assert probe_out["skill_reuse_ok"] is True
+    assert probe_out["priority_ok"] is True
+    assert probe_out["schema_coercion_ok"] is True
+    assert probe_out["security_ok"] is True
+    assert probe_out["errors"] == []
+
+    # 2. Verify womb_run_trial(teardown_after=True) with promo_ok=True releases _active_womb_key
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir(parents=True)
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.name", "Test")
+    _git(repo_dir, "config", "user.email", "test@aoc.local")
+    for rel in CONSTITUTIONAL_FILES:
+        dst = repo_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text("# const\n", encoding="utf-8")
+    (repo_dir / "config" / "agents.yaml").write_text("agents:\n  - name: codex\n    enabled: true\n", encoding="utf-8")
+    (repo_dir / "app" / "cognition").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "app" / "cognition" / "helper.py").write_text("X = 1\n", encoding="utf-8")
+    _git(repo_dir, "add", "-A")
+    _git(repo_dir, "commit", "-m", "init main")
+
+    _git(repo_dir, "checkout", "-b", "evo/good")
+    (repo_dir / "app" / "cognition" / "helper.py").write_text("X = 2\n", encoding="utf-8")
+    _git(repo_dir, "add", "-A")
+    _git(repo_dir, "commit", "-m", "good evo")
+    _git(repo_dir, "checkout", "main")
+
+    async def _fake_docker(_args: list[str]):
+        return 0, "ok", ""
+
+    def _fake_http_factory(**_kw):
+        def _handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"status": "ok", "database": "ok", "scheduler_running": False})
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+
+    async def _fake_bs(ek: str, schema: str):
+        return {"instance_key": ek, "db_schema": schema, "passed": True, "checks": [{"name": "ok", "passed": True}]}
+
+    async def _fake_trial(**_kw):
+        return {
+            "salt": "testsalt01",
+            "blank_slate_passed": True,
+            "hard_lock_passed": True,
+            "security_passed": True,
+            "api_smoke_passed": True,
+            "logs_clean": True,
+            "pytest_passed": True,
+            "cycles_attempted": 1,
+            "cycles_succeeded": 1,
+            "avg_cycle_seconds": 10.0,
+            "pytest_duration_seconds": 2.0,
+            "bench_passed": 2,
+            "bench_total": 2,
+            "painpoint_passed": 2,
+            "painpoint_total": 2,
+            "rss_mb": 200.0,
+        }
+
+    monkeypatch.setattr("app.verifier.service.run_womb_salted_trial", _fake_trial)
+
+    mgr = CandidateVerifierManager(
+        repo_root=repo_dir,
+        instances_root=tmp_path / "instances",
+        pg_host_db_url=f"sqlite+aiosqlite:///{tmp_path / 'unused.db'}",
+        disk_free_ratio_fn=lambda _p: 0.50,
+        docker_fn=_fake_docker,
+        http_client_factory=_fake_http_factory,
+        schema_drop_fn=lambda _s: True,
+        schema_exists_fn=lambda _s: False,
+        schema_list_fn=lambda: [],
+        port_allocator_fn=lambda _a, _b: 9216,
+        blank_slate_verify_fn=_fake_bs,
+    )
+
+    base_start = await mgr.womb_start(
+        WombStartRequest(
+            embryo_key="womb-gen0-deadbeef",
+            proposal_key="parent-baseline",
+            git_ref="main",
+            generation=0,
+            is_baseline=True,
+        )
+    )
+    assert base_start.passed is True
+
+    trial_res = await mgr.womb_run_trial(
+        "womb-gen0-deadbeef",
+        WombRunTrialRequest(run_cycles=1, teardown_after=True),
+    )
+    assert trial_res.passed is True
+    assert trial_res.promotion_eligible is True
+    assert trial_res.zero_residual is True
+    assert mgr._active_womb_key is None
+    assert mgr._womb_records["womb-gen0-deadbeef"]["stage"] == "BASELINE_DONE"
+
+    # Follow-up candidate must start without Single-embryo womb busy deadlock
+    cand_start = await mgr.womb_start(
+        WombStartRequest(embryo_key="womb-gen1-11223344", git_ref="evo/good", generation=1)
+    )
+    assert cand_start.passed is True
+    assert cand_start.error is None
+    await mgr.womb_abort("womb-gen1-11223344")

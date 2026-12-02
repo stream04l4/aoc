@@ -35,6 +35,24 @@ STRATEGIC_CATEGORIES: frozenset[str] = frozenset(
         "resilience",
     }
 )
+_CATEGORY_ALIASES: dict[str, str] = {
+    "reliability": "resilience",
+    "stability": "resilience",
+    "robustness": "resilience",
+    "fault_tolerance": "resilience",
+    "efficiency": "resource_margin",
+    "cost": "resource_margin",
+    "performance": "resource_margin",
+    "capability": "capability_leverage",
+    "skills": "capability_leverage",
+    "self_evolution": "capability_leverage",
+    "evolution": "capability_leverage",
+    "reputation": "verifiable_reputation",
+    "trust": "verifiable_reputation",
+    "knowledge": "knowledge_map",
+    "research": "knowledge_map",
+    "curiosity": "knowledge_map",
+}
 STRATEGIC_STATUSES: frozenset[str] = frozenset({"PROPOSED", "ACTIVE", "PAUSED", "ACHIEVED", "PRUNED"})
 
 _ASCII_RE = re.compile(r"[a-z0-9_]{2,}")
@@ -139,6 +157,7 @@ class StrategicGoalManager:
             raise ValueError(f"Invalid parent_drive '{cand.parent_drive}'; expected one of {sorted(L0_DRIVES)}")
 
         cat = str(cand.category or "").strip().lower()
+        cat = _CATEGORY_ALIASES.get(cat, cat)
         if cat not in STRATEGIC_CATEGORIES:
             raise ValueError(f"Invalid category '{cand.category}'; expected one of {sorted(STRATEGIC_CATEGORIES)}")
 

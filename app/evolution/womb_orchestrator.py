@@ -193,6 +193,14 @@ class WombOrchestrator:
         )
         return payload
 
+    async def _release_source_idea(self, source_idea_key: str | None, *, status: str) -> None:
+        if not source_idea_key or self.priority_arbiter is None:
+            return
+        try:
+            await self.priority_arbiter.consume_idea(source_idea_key, status=status, now=utcnow())
+        except Exception:
+            pass
+
     async def incubate_candidate(
         self,
         *,
@@ -287,6 +295,10 @@ class WombOrchestrator:
                     failure_reason=start_res.error or "womb_start_failed",
                     finished_at=utcnow(),
                 )
+                const_rej = (not start_res.hard_lock_passed) or (
+                    "REJECTED_CONSTITUTIONAL" in str(start_res.error or "")
+                )
+                await self._release_source_idea(source_idea_key, status="archived" if const_rej else "open")
                 return {
                     "ok": False,
                     "embryo_key": embryo_key,
@@ -339,6 +351,7 @@ class WombOrchestrator:
                     failure_reason=trial_res.error or "constitutional_violation",
                     finished_at=utcnow(),
                 )
+                await self._release_source_idea(source_idea_key, status="archived")
                 return {
                     "ok": False,
                     "embryo_key": embryo_key,
@@ -367,6 +380,7 @@ class WombOrchestrator:
                             failure_reason=promo_res.error or "promotion_rejected",
                             finished_at=utcnow(),
                         )
+                        await self._release_source_idea(source_idea_key, status="open")
                         return {
                             "ok": False,
                             "embryo_key": embryo_key,
@@ -393,6 +407,7 @@ class WombOrchestrator:
                     failure_reason="Promotion eligible but auto_promote disabled or quota/cooldown active",
                     finished_at=utcnow(),
                 )
+                await self._release_source_idea(source_idea_key, status="open")
                 return {
                     "ok": True,
                     "embryo_key": embryo_key,
@@ -442,11 +457,7 @@ class WombOrchestrator:
                 failure_reason=reason[:800],
                 finished_at=utcnow(),
             )
-            if source_idea_key and self.priority_arbiter is not None:
-                try:
-                    await self.priority_arbiter.consume_idea(source_idea_key, status="archived", now=utcnow())
-                except Exception:
-                    pass
+            await self._release_source_idea(source_idea_key, status="archived")
             try:
                 lesson_txt = (
                     f"[Womb Culling Lesson] 胚胎 {embryo_key} ({proposal_key or git_ref}) 未通过空白子宫胎检被自然淘汰："

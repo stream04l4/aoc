@@ -356,6 +356,10 @@ class CognitionBrain(BrainInterface):
             "function/helper names; the kernel runs authoritative worktree diff + pytest checks), AND populate "
             "`self_edit_spec={'target_files': ['app/...'], 'hypothesis': '<why>', 'change_summary': '<what>', "
             "'test_targets': ['tests/unit/...'], 'rollback_plan': '<how>', 'queue_key': '<optional>'}`. "
+            "Whenever you add a new helper or module under `app/`, include the active runtime integration file(s) "
+            "(e.g. `app/cognition/brain.py`, `app/cognition/preflight.py`, `app/core/loop.py`, `app/skills/matcher.py`) "
+            "in `target_files` and wire the new code into live execution — standalone dead modules or JSON/MD artifacts "
+            "inside `app/` are rejected by the kernel. "
             "Encourage creative, high-leverage implementations on isolated branch `evo/auto`, and do NOT ask Codex to run "
             "full/unrelated test suites inside objective/description (keep git commit/push and host `/home/ubuntu` paths out)."
             if context.self_edit_enabled
@@ -850,8 +854,10 @@ class CognitionBrain(BrainInterface):
         system_prompt = (
             "You are the Pro-Creativity Self-Edit Reviewer for AOC on isolated experimental branch `evo/auto` "
             "(`main` stays untouched). Approve by default (`approved=true`) whenever syntax & pytest passed; reject ONLY "
-            "for clear credential/secret leakage, disabling auth/lifecycle kill-switch guards, or severely broken/"
-            "destructive code. NEVER veto ambitious refactors, new modules/features, drive experiments, or creative tuning.\n"
+            "for clear credential/secret leakage, disabling auth/lifecycle kill-switch guards, severely broken/"
+            "destructive code, unwired dead-code island modules/helpers under `app/` that are only imported by unit tests "
+            "with zero live runtime call sites, or non-code research artifacts (`report.json`/`*.sha256`/`*.md`) dumped into `app/`. "
+            "NEVER veto ambitious refactors, new wired modules/features, drive experiments, or creative tuning.\n"
             "Return compact JSON `{approved, risk_level, summary_zh, concerns, restart_required}` where `summary_zh` "
             "is plain Simplified Chinese (<= 160 chars) suitable for reporting to creator Joel, and `concerns` is an "
             "empty list when approved. Keep internal reasoning brief."

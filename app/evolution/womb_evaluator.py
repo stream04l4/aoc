@@ -230,7 +230,7 @@ with tempfile.TemporaryDirectory(dir=str(ws_root), prefix="womb_probe_") as td:
     tdp = Path(td)
     try:
         mod_file = tdp / "salted_math.py"
-        mod_file.write_text(f"def salted_checksum(vals):\\n    return f'{{salt}}:{{sum(vals)}}'\\n", encoding="utf-8")
+        mod_file.write_text("SALT = " + repr(salt) + "\\ndef salted_checksum(vals):\\n    return SALT + ':' + str(sum(vals))\\n", encoding="utf-8")
         ns = {{}}
         exec(mod_file.read_text(encoding="utf-8"), ns)
         assert ns["salted_checksum"]([3, 7, 11]) == f"{{salt}}:21"

@@ -1424,6 +1424,7 @@ class CandidateVerifierManager:
                         stage="CULLED",
                         error=f"Single-embryo womb busy with active embryo '{self._active_womb_key}'",
                     )
+                self._active_womb_key = None
 
             free_ratio = float(self._disk_free_ratio_fn(self.instances_root))
             if free_ratio < self.min_free_disk_ratio:
@@ -1794,7 +1795,13 @@ class CandidateVerifierManager:
                 )
                 if not zero_res and not error_msg:
                     error_msg = f"cleanup_errors: {cleanup_errs}"
-                if not promo_ok and self._active_womb_key == embryo_key:
+                if rec.get("is_baseline"):
+                    rec["stage"] = "BASELINE_DONE" if error_msg is None else "CULLED"
+                elif not promo_ok:
+                    rec["stage"] = "CULLED"
+                else:
+                    rec["stage"] = "EVALUATED_TORNDOWN"
+                if self._active_womb_key == embryo_key:
                     self._active_womb_key = None
             rec["updated_at"] = utcnow().isoformat()
             self._save_womb_state()
